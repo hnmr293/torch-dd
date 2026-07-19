@@ -13,9 +13,20 @@ import torch
 import torch._inductor.config as inductor_config
 
 import torch_dd as dd
-from torch_dd import DD, DDTensor
+from torch_dd import DD, DDTensor, native
 
 from helpers import rand_dd
+
+
+@pytest.fixture(autouse=True)
+def _force_python_backend():
+    # These tests verify Inductor's codegen of the pure-torch EFT path; with
+    # the native backend enabled the ops would compile as opaque custom ops
+    # and the assertions would be vacuous.
+    prev = native._enabled
+    native.enable(False)
+    yield
+    native.enable(prev)
 
 # By default ptxas contracts mul+add chains into DFMA, which destroys the
 # EFT error terms (observed as fma.rn.f64 in the generated PTX). On torch
