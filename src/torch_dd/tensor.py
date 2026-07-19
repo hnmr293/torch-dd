@@ -17,7 +17,7 @@ import torch
 from torch import Tensor
 from torch.utils._pytree import tree_map
 
-from . import core
+from . import core, mathfn
 from .core import DD
 
 aten = torch.ops.aten
@@ -246,6 +246,23 @@ _HANDLERS[aten.reciprocal] = _reciprocal
 _HANDLERS[aten.abs] = _unary(core.abs)
 _HANDLERS[aten.sqrt] = _unary(core.sqrt)
 _HANDLERS[aten.sgn] = _sgn
+_HANDLERS[aten.exp] = _unary(mathfn.exp)
+_HANDLERS[aten.log] = _unary(mathfn.log)
+_HANDLERS[aten.sin] = _unary(mathfn.sin)
+_HANDLERS[aten.cos] = _unary(mathfn.cos)
+_HANDLERS[aten.tan] = _unary(mathfn.tan)
+_HANDLERS[aten.sinh] = _unary(mathfn.sinh)
+_HANDLERS[aten.cosh] = _unary(mathfn.cosh)
+_HANDLERS[aten.tanh] = _unary(mathfn.tanh)
+_HANDLERS[aten.rsqrt] = _unary(mathfn.rsqrt)
+
+
+def _pow(func, args, kwargs):
+    like = _find_dd(args[:2])
+    return _wrap(mathfn.pow(_promote(args[0], like), _promote(args[1], like)))
+
+
+_HANDLERS[aten.pow] = _pow
 _HANDLERS[aten.eq] = _compare(core.eq)
 _HANDLERS[aten.ne] = _compare(core.ne)
 _HANDLERS[aten.lt] = _compare(core.lt)
