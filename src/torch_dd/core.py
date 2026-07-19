@@ -336,7 +336,7 @@ def mm(x: DD, y: DD) -> DD:
     _require_f64(x.hi, x.lo, y.hi, y.lo)
     if x.hi.dim() != 2 or y.hi.dim() != 2:
         raise ValueError("mm expects 2-D operands")
-    if x.hi.is_cuda and x.hi.device == y.hi.device:
+    if x.hi.device == y.hi.device:
         from . import ozaki
 
         if ozaki.should_use(x, y):
