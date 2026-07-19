@@ -28,9 +28,10 @@ ELEM_SIZES = [1_000, 10_000, 100_000, 1_000_000, 10_000_000]
 # Elementwise ops only; on CPU a single 1e8 DD division already takes >15 s,
 # so the largest tier is restricted to CUDA.
 CUDA_EXTRA_ELEM_SIZES = [100_000_000]
-# 512 is the ceiling for the non-chunked mm: the (n, k, m) DD product buffer
-# is 2.1 GB there, and 768 would need ~11 GB peak.
-MM_SIZES = [128, 256, 512]
+# The measured paths (FP64 kernel / Ozaki) do not materialize the (n, k, m)
+# product, so large sizes are fine. Do not run these sizes through the
+# pure-torch fallback mm: it would need ~17 GB at 1024.
+MM_SIZES = [128, 256, 512, 1024, 2048]
 TIME_BUDGET_S = 1.5
 MIN_REPEAT, MAX_REPEAT = 3, 10
 OUT_DIR = Path(__file__).resolve().parent

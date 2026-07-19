@@ -101,3 +101,12 @@ def _register_fakes() -> None:
     def _(ah, al, bh, bl):
         shape = (ah.size(0), bh.size(1))
         return ah.new_empty(shape), ah.new_empty(shape)
+
+    @torch.library.register_fake("torch_dd::ozaki_slice")
+    def _(hi, lo, e, slices, slice_bits):
+        return hi.new_empty((slices, hi.numel()), dtype=torch.int8)
+
+    @torch.library.register_fake("torch_dd::ozaki_acc")
+    def _(levels, ef, slice_bits):
+        n = levels.size(1)
+        return levels.new_empty((n,)), levels.new_empty((n,))

@@ -192,6 +192,9 @@ TORCH_LIBRARY(torch_dd, m) {
   m.def("cmp_dd(Tensor ah, Tensor al, Tensor bh, Tensor bl, int mode) -> Tensor");
   m.def("sum_dd_rows(Tensor ah, Tensor al) -> (Tensor, Tensor)");
   m.def("mm_dd(Tensor ah, Tensor al, Tensor bh, Tensor bl) -> (Tensor, Tensor)");
+  // CUDA-only helpers for the Ozaki-scheme mm (see ozaki.py).
+  m.def("ozaki_slice(Tensor hi, Tensor lo, Tensor e, int slices, int slice_bits) -> Tensor");
+  m.def("ozaki_acc(Tensor levels, Tensor ef, int slice_bits) -> (Tensor, Tensor)");
 }
 
 TORCH_LIBRARY_IMPL(torch_dd, CPU, m) {

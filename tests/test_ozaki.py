@@ -1,0 +1,196 @@
+"""Tests for the Ozaki-scheme mm (INT8 tensor-core path, CUDA only).
+
+The scheme splits each DD entry into 6-bit signed digits with row/column
+shared exponents, computes all digit-pair products exactly with int8
+GEMMs (int32 accumulate), and reconstructs the result level by level in
+DD. Accuracy must satisfy the same O(k * 2**-105 * sum|terms|) contract
+as the FP64 kernel; results are NOT bit-identical to it.
+"""
+
+import mpmath
+import pytest
+import torch
+
+import torch_dd as dd
+from torch_dd import ozaki
+
+from helpers import dd_to_mp, rand_dd
+
+pytestmark = pytest.mark.skipif(
+    not torch.cuda.is_available() or not ozaki.is_available(),
+    reason="CUDA and torch._int_mm are required",
+)
+
+
+def _mm_refs_and_bounds(a, b, n, k, m, coeff=2):
+    a_mp = _rows(a)
+    b_mp = _rows(b)
+    refs, bounds = [], []
+    for i in range(n):
+        for j in range(m):
+            terms = [a_mp[i][kk] * b_mp[kk][j] for kk in range(k)]
+            refs.append(sum(terms, mpmath.mpf(0)))
+            bounds.append(coeff * k * 2.0**-105 * float(sum(abs(t) for t in terms)))
+    return refs, bounds
+
+
+def _assert_mm_within(c, refs, bounds):
+    __tracebackhide__ = True
+    vals = dd_to_mp(c)
+    for v, r, bound in zip(vals, refs, bounds):
+        assert abs(float(v - r)) <= max(bound, 1e-320)
+
+
+def _rows(x):
+    his = x.hi.cpu().tolist()
+    los = x.lo.cpu().tolist()
+    return [
+        [mpmath.mpf(h) + mpmath.mpf(l) for h, l in zip(rh, rl)]
+        for rh, rl in zip(his, los)
+    ]
+
+
+def _rand_mat(rows, cols, gen, emin, emax, seed_shift=0):
+    flat = rand_dd(rows * cols, gen, emin, emax, "cuda")
+    return dd.DD(flat.hi.reshape(rows, cols), flat.lo.reshape(rows, cols))
+
+
+def test_accuracy_random():
+    gen = torch.Generator().manual_seed(100)
+    a = _rand_mat(8, 512, gen, -10, 10)
+    b = _rand_mat(512, 8, gen, -10, 10)
+    c = ozaki.mm(a, b)
+    refs, bounds = _mm_refs_and_bounds(a, b, 8, 512, 8)
+    _assert_mm_within(c, refs, bounds)
+
+
+def test_accuracy_random_python_fallback():
+    # Without the native extension the slice/accumulate steps run as torch
+    # op loops; accuracy must be unchanged.
+    from torch_dd import native
+
+    gen = torch.Generator().manual_seed(108)
+    a = _rand_mat(8, 256, gen, -6, 6)
+    b = _rand_mat(256, 8, gen, -6, 6)
+    prev = native.is_enabled()
+    native.enable(False)
+    try:
+        c = ozaki.mm(a, b)
+    finally:
+        native.enable(prev)
+    refs, bounds = _mm_refs_and_bounds(a, b, 8, 256, 8)
+    _assert_mm_within(c, refs, bounds)
+
+
+def test_moderate_dynamic_range():
+    # Spread the contract check accepts: same exponent scale per row/col
+    # with full mantissa variation and mixed signs.
+    gen = torch.Generator().manual_seed(101)
+    a = _rand_mat(6, 128, gen, -3, 3)
+    b = _rand_mat(128, 6, gen, -3, 3)
+    c = ozaki.mm(a, b)
+    refs, bounds = _mm_refs_and_bounds(a, b, 6, 128, 6)
+    _assert_mm_within(c, refs, bounds)
+
+
+def test_wide_dynamic_range_rejected():
+    # Entries below rowmax * 2**-108 vanish from the slices and would
+    # violate the accuracy contract: the direct API must refuse, and the
+    # router must fall back to the FP64 kernel.
+    gen = torch.Generator().manual_seed(107)
+    a = _rand_mat(256, 512, gen, -60, 60)
+    b = _rand_mat(512, 256, gen, -60, 60)
+    assert not ozaki.should_use(a, b)
+    with pytest.raises(ValueError):
+        ozaki.mm(a, b)
+    c = dd.mm(a, b)  # routed: must go through the FP64 kernel and succeed
+    assert torch.isfinite(c.hi).all()
+
+
+def test_dd_tail_preserved():
+    # Entries 1 + 2**-60: the result must carry the cross terms far below
+    # float64 resolution, proving the full 106-bit path works.
+    n = 24
+    one = torch.ones(n, n, dtype=torch.float64, device="cuda")
+    a = dd.from_hilo(one, torch.full_like(one, 2.0**-60))
+    c = ozaki.mm(a, a)
+    ref = n * (1 + mpmath.mpf(2) ** -60) ** 2
+    vals = dd_to_mp(c)
+    for v in vals:
+        assert abs(float((v - ref) / ref)) <= n * 2.0**-104
+
+
+def test_small_integers_exact():
+    # Small integer matrices: every stage (digits, int GEMM, level sums,
+    # final adds) is exact, so the result must be exactly correct.
+    gen = torch.Generator().manual_seed(102)
+    a_i = torch.randint(-50, 51, (20, 40), generator=gen).double().cuda()
+    b_i = torch.randint(-50, 51, (40, 20), generator=gen).double().cuda()
+    c = ozaki.mm(dd.from_tensor(a_i), dd.from_tensor(b_i))
+    ref = a_i.cpu().long() @ b_i.cpu().long()
+    assert (c.hi.cpu().long() == ref).all()
+    assert (c.lo == 0).all()
+
+
+def test_zero_rows_and_columns():
+    gen = torch.Generator().manual_seed(103)
+    a = _rand_mat(8, 64, gen, -5, 5)
+    b = _rand_mat(64, 8, gen, -5, 5)
+    a.hi[3].zero_()
+    a.lo[3].zero_()
+    b.hi[:, 5].zero_()
+    b.lo[:, 5].zero_()
+    c = ozaki.mm(a, b)
+    assert (c.hi[3] == 0).all() and (c.lo[3] == 0).all()
+    assert (c.hi[:, 5] == 0).all() and (c.lo[:, 5] == 0).all()
+    refs, bounds = _mm_refs_and_bounds(a, b, 8, 64, 8)
+    _assert_mm_within(c, refs, bounds)
+
+
+def test_padding_shapes():
+    # n, m below the _int_mm minimum and k not a multiple of 8 must be
+    # handled by exact zero padding.
+    # Narrow exponent range: this test exercises the padding mechanics,
+    # not the dynamic-range contract check.
+    gen = torch.Generator().manual_seed(104)
+    for n, k, m in [(2, 7, 3), (4, 100, 5), (17, 33, 19)]:
+        a = _rand_mat(n, k, gen, -2, 2)
+        b = _rand_mat(k, m, gen, -2, 2)
+        c = ozaki.mm(a, b)
+        assert c.hi.shape == (n, m)
+        refs, bounds = _mm_refs_and_bounds(a, b, n, k, m)
+        _assert_mm_within(c, refs, bounds)
+
+
+def test_core_mm_routes_and_falls_back():
+    # 256*512*256 is above the routing work threshold.
+    gen = torch.Generator().manual_seed(105)
+    a = _rand_mat(256, 512, gen, -10, 10)
+    b = _rand_mat(512, 256, gen, -10, 10)
+    # Both the routed (default) and forced-kernel results must satisfy the
+    # accuracy contract on a sample of entries.
+    c_routed = dd.mm(a, b)
+    prev = ozaki.is_enabled()
+    ozaki.enable(False)
+    try:
+        c_kernel = dd.mm(a, b)
+    finally:
+        ozaki.enable(prev)
+    a_sub = dd.DD(a.hi[:2], a.lo[:2])
+    b_sub = dd.DD(b.hi[:, :2].contiguous(), b.lo[:, :2].contiguous())
+    refs, bounds = _mm_refs_and_bounds(a_sub, b_sub, 2, 512, 2)
+    for c in (c_routed, c_kernel):
+        sub = dd.DD(c.hi[:2, :2], c.lo[:2, :2])
+        _assert_mm_within(sub, refs, bounds)
+
+
+def test_nonfinite_falls_back_to_kernel():
+    # Above the routing threshold, so the finiteness check is what forces
+    # the fallback to the FP64 kernel.
+    gen = torch.Generator().manual_seed(106)
+    a = _rand_mat(256, 512, gen, -5, 5)
+    b = _rand_mat(512, 256, gen, -5, 5)
+    a.hi[0, 0] = float("inf")
+    c = dd.mm(a, b)
+    assert torch.isinf(c.hi[0]).any() or torch.isnan(c.hi[0]).any()
+    assert torch.isfinite(c.hi[1:]).all()

@@ -180,6 +180,85 @@ __global__ void mm_tiled_kernel(const double* ah, const double* al,
   }
 }
 
+// Extract signed (2**slice_bits/2)-bounded digits of hi+lo scaled by 2**-e.
+// One thread per element; all extraction steps are exact DD operations.
+__global__ void ozaki_slice_kernel(const double* hi, const double* lo,
+                                   const int* e, int8_t* out, int64_t n,
+                                   int64_t slices, double step) {
+  int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
+  for (int64_t i = blockIdx.x * static_cast<int64_t>(blockDim.x) + threadIdx.x; i < n;
+       i += stride) {
+    dd2 r{ldexp(hi[i], -e[i]), ldexp(lo[i], -e[i])};
+    for (int64_t t = 0; t < slices; ++t) {
+      r.hi *= step;
+      r.lo *= step;
+      double c = nearbyint(r.hi);
+      out[t * n + i] = static_cast<int8_t>(c);
+      r = dd_add_d(r, -c);
+    }
+  }
+}
+
+// Accumulate the per-level sums into a DD result, smallest level first.
+// levels is (num_levels, n) row-major; the ldexp weight equals the exact
+// two-step power-of-two scaling of the python fallback.
+__global__ void ozaki_acc_kernel(const double* levels, const int* ef, double* oh,
+                                 double* ol, int64_t n, int64_t num_levels,
+                                 int64_t slice_bits) {
+  int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
+  for (int64_t i = blockIdx.x * static_cast<int64_t>(blockDim.x) + threadIdx.x; i < n;
+       i += stride) {
+    dd2 acc{0.0, 0.0};
+    for (int64_t l = num_levels - 1; l >= 0; --l) {
+      int exp2w = ef[i] - static_cast<int>(slice_bits * (l + 2));
+      acc = dd_add_d(acc, ldexp(levels[l * n + i], exp2w));
+    }
+    oh[i] = acc.hi;
+    ol[i] = acc.lo;
+  }
+}
+
+Tensor ozaki_slice_cuda(const Tensor& hi, const Tensor& lo, const Tensor& e,
+                        int64_t slices, int64_t slice_bits) {
+  check_inputs({&hi, &lo});
+  TORCH_CHECK(e.scalar_type() == at::kInt && e.is_contiguous() &&
+                  e.numel() == hi.numel(),
+              "torch_dd: ozaki_slice expects a contiguous int32 exponent tensor");
+  int64_t n = hi.numel();
+  Tensor out = at::empty({slices, n}, hi.options().dtype(at::kChar));
+  if (n > 0) {
+    ozaki_slice_kernel<<<blocks_for(n), kThreads, 0,
+                         at::cuda::getCurrentCUDAStream()>>>(
+        hi.const_data_ptr<double>(), lo.const_data_ptr<double>(),
+        e.const_data_ptr<int>(), out.mutable_data_ptr<int8_t>(), n, slices,
+        static_cast<double>(1LL << slice_bits));
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+  }
+  return out;
+}
+
+std::tuple<Tensor, Tensor> ozaki_acc_cuda(const Tensor& levels, const Tensor& ef,
+                                          int64_t slice_bits) {
+  TORCH_CHECK(levels.scalar_type() == at::kDouble && levels.is_contiguous() &&
+                  levels.dim() == 2,
+              "torch_dd: ozaki_acc expects a contiguous (levels, n) float64 tensor");
+  TORCH_CHECK(ef.scalar_type() == at::kInt && ef.is_contiguous() &&
+                  ef.numel() == levels.size(1),
+              "torch_dd: ozaki_acc expects a contiguous int32 exponent tensor");
+  int64_t n = levels.size(1);
+  Tensor oh = at::empty({n}, levels.options());
+  Tensor ol = at::empty({n}, levels.options());
+  if (n > 0) {
+    ozaki_acc_kernel<<<blocks_for(n), kThreads, 0,
+                       at::cuda::getCurrentCUDAStream()>>>(
+        levels.const_data_ptr<double>(), ef.const_data_ptr<int>(),
+        oh.mutable_data_ptr<double>(), ol.mutable_data_ptr<double>(), n,
+        levels.size(0), slice_bits);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+  }
+  return {oh, ol};
+}
+
 template <typename Op>
 std::tuple<Tensor, Tensor> binary_cuda_impl(const Tensor& ah, const Tensor& al,
                                             const Tensor& bh, const Tensor& bl) {
@@ -298,4 +377,6 @@ TORCH_LIBRARY_IMPL(torch_dd, CUDA, m) {
   m.impl("cmp_dd", torch_dd::cmp_cuda);
   m.impl("sum_dd_rows", torch_dd::sum_rows_cuda);
   m.impl("mm_dd", torch_dd::mm_cuda);
+  m.impl("ozaki_slice", torch_dd::ozaki_slice_cuda);
+  m.impl("ozaki_acc", torch_dd::ozaki_acc_cuda);
 }
