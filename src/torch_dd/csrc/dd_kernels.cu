@@ -374,6 +374,16 @@ TORCH_LIBRARY_IMPL(torch_dd, CUDA, m) {
   m.impl("neg_dd", torch_dd::unary_cuda_impl<torch_dd::NegOp>);
   m.impl("abs_dd", torch_dd::unary_cuda_impl<torch_dd::AbsOp>);
   m.impl("sqrt_dd", torch_dd::unary_cuda_impl<torch_dd::SqrtOp>);
+  m.impl("exp_dd", torch_dd::unary_cuda_impl<torch_dd::ExpOp>);
+  m.impl("log_dd", torch_dd::unary_cuda_impl<torch_dd::LogOp>);
+  m.impl("sin_dd", torch_dd::unary_cuda_impl<torch_dd::SinOp>);
+  m.impl("cos_dd", torch_dd::unary_cuda_impl<torch_dd::CosOp>);
+  m.impl("tan_dd", torch_dd::unary_cuda_impl<torch_dd::TanOp>);
+  m.impl("sinh_dd", torch_dd::unary_cuda_impl<torch_dd::SinhOp>);
+  m.impl("cosh_dd", torch_dd::unary_cuda_impl<torch_dd::CoshOp>);
+  m.impl("tanh_dd", torch_dd::unary_cuda_impl<torch_dd::TanhOp>);
+  m.impl("rsqrt_dd", torch_dd::unary_cuda_impl<torch_dd::RsqrtOp>);
+  m.impl("pow_dd", torch_dd::binary_cuda_impl<torch_dd::PowOp>);
   m.impl("cmp_dd", torch_dd::cmp_cuda);
   m.impl("sum_dd_rows", torch_dd::sum_rows_cuda);
   m.impl("mm_dd", torch_dd::mm_cuda);

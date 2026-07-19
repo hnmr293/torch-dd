@@ -77,6 +77,8 @@ def exp(x: DD) -> DD:
     ~2**-115; nine squarings unfold the 512 factor.
     """
     core._require_f64(x.hi, x.lo)
+    if core._use_native(x.hi):
+        return DD(*torch.ops.torch_dd.exp_dd(x.hi.contiguous(), x.lo.contiguous()))
     ln2 = _const(dd_const.LN2, x.hi)
     m = torch.round(x.hi / dd_const.LN2[0])
     m = torch.nan_to_num(m, nan=0.0, posinf=1100.0, neginf=-1100.0)
@@ -105,6 +107,8 @@ def exp(x: DD) -> DD:
 def log(x: DD) -> DD:
     """log via one Newton step on exp: y1 = y0 + x*exp(-y0) - 1."""
     core._require_f64(x.hi, x.lo)
+    if core._use_native(x.hi):
+        return DD(*torch.ops.torch_dd.log_dd(x.hi.contiguous(), x.lo.contiguous()))
     y0 = torch.log(x.hi)
     y = DD(y0, torch.zeros_like(y0))
     e = exp(core.neg(y))
@@ -169,14 +173,23 @@ def _sincos(x: DD):
 
 
 def sin(x: DD) -> DD:
+    core._require_f64(x.hi, x.lo)
+    if core._use_native(x.hi):
+        return DD(*torch.ops.torch_dd.sin_dd(x.hi.contiguous(), x.lo.contiguous()))
     return _sincos(x)[0]
 
 
 def cos(x: DD) -> DD:
+    core._require_f64(x.hi, x.lo)
+    if core._use_native(x.hi):
+        return DD(*torch.ops.torch_dd.cos_dd(x.hi.contiguous(), x.lo.contiguous()))
     return _sincos(x)[1]
 
 
 def tan(x: DD) -> DD:
+    core._require_f64(x.hi, x.lo)
+    if core._use_native(x.hi):
+        return DD(*torch.ops.torch_dd.tan_dd(x.hi.contiguous(), x.lo.contiguous()))
     s, c = _sincos(x)
     return core.div(s, c)
 
@@ -212,6 +225,8 @@ def _saturate(x: DD, r: DD, limit: float) -> DD:
 
 def sinh(x: DD) -> DD:
     core._require_f64(x.hi, x.lo)
+    if core._use_native(x.hi):
+        return DD(*torch.ops.torch_dd.sinh_dd(x.hi.contiguous(), x.lo.contiguous()))
     e, recip = _exp_pair(x)
     big = _half(core.sub(e, recip))
     r = _where(x.hi.abs() <= _SINH_SMALL, _sinh_taylor(x), big)
@@ -220,6 +235,8 @@ def sinh(x: DD) -> DD:
 
 def cosh(x: DD) -> DD:
     core._require_f64(x.hi, x.lo)
+    if core._use_native(x.hi):
+        return DD(*torch.ops.torch_dd.cosh_dd(x.hi.contiguous(), x.lo.contiguous()))
     e, recip = _exp_pair(x)
     r = _half(core.add(e, recip))
     over = x.hi.abs() > _EXP_OVERFLOW
@@ -230,6 +247,8 @@ def cosh(x: DD) -> DD:
 
 def tanh(x: DD) -> DD:
     core._require_f64(x.hi, x.lo)
+    if core._use_native(x.hi):
+        return DD(*torch.ops.torch_dd.tanh_dd(x.hi.contiguous(), x.lo.contiguous()))
     small_mask = x.hi.abs() <= _SINH_SMALL
     s = _sinh_taylor(x)
     c = core.sqrt(core.add_d(core.mul(s, s), torch.ones_like(x.hi)))
@@ -249,6 +268,8 @@ def tanh(x: DD) -> DD:
 def rsqrt(x: DD) -> DD:
     """1/sqrt(x) via one Newton step: y1 = y0 + y0*(1 - x*y0**2)/2."""
     core._require_f64(x.hi, x.lo)
+    if core._use_native(x.hi):
+        return DD(*torch.ops.torch_dd.rsqrt_dd(x.hi.contiguous(), x.lo.contiguous()))
     y0 = 1.0 / torch.sqrt(x.hi)
     y = DD(y0, torch.zeros_like(y0))
     resid = core.add_d(core.neg(core.mul(x, core.mul(y, y))), torch.ones_like(x.hi))
@@ -261,4 +282,7 @@ def rsqrt(x: DD) -> DD:
 
 def pow(x: DD, y: DD) -> DD:  # noqa: A001 - named after torch.pow
     """x**y = exp(y * log(x)); domain x > 0 (nan otherwise, like exp/log)."""
+    core._require_f64(x.hi, x.lo, y.hi, y.lo)
+    if core._use_native(x.hi, y.hi):
+        return DD(*torch.ops.torch_dd.pow_dd(*core._bc2(x, y)))
     return exp(core.mul(y, log(x)))

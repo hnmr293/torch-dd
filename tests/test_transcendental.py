@@ -255,6 +255,35 @@ def test_pow_exact_case(device):
     assert_close_mp(dd.pow(x, y), [mpmath.mpf(1024)] * 2, TOL)
 
 
+# ---------------------------------------------------------------- backends
+
+
+def test_native_kernels_match_python(device):
+    # The fused kernels mirror the torch-composition operation order, so
+    # they agree to DD accuracy; exact bit-equality is not required where
+    # the f64 seed primitives (log/sqrt) differ by 1 ulp between backends.
+    from torch_dd import native
+
+    if not native.is_available():
+        pytest.skip("native extension is not built")
+    x = _uniform(128, 142, device, 0.1, 20.0)
+    y = _uniform(128, 143, device, -3.0, 3.0)
+    cases = [(f, (x,)) for f in (dd.exp, dd.log, dd.sin, dd.cos, dd.tan,
+                                 dd.sinh, dd.cosh, dd.tanh, dd.rsqrt)]
+    cases.append((dd.pow, (x, y)))
+    for fn, args in cases:
+        native.enable(True)
+        a = fn(*args)
+        native.enable(False)
+        try:
+            b = fn(*args)
+        finally:
+            native.enable(True)
+        diff = (a.hi - b.hi).abs() + (a.lo - b.lo).abs()
+        bound = 2.0**-98 * torch.clamp(b.hi.abs(), min=1.0)
+        assert (diff <= bound).all(), fn
+
+
 # ---------------------------------------------------------------- DDTensor
 
 

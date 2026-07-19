@@ -181,6 +181,250 @@ DD_HOSTDEV dd2 dd_sqrt(const dd2& x) {
   return r;
 }
 
+// ---------------------------------------------------------------------------
+// Transcendental functions (QD algorithms). Every function mirrors the
+// torch-composition in mathfn.py operation by operation, using the same
+// exact hex constants as dd_const.py, so the backends agree to DD accuracy
+// (bit-identical except where the f64 seed primitives log/sqrt differ by
+// 1 ulp between torch and libm).
+
+DD_HOSTDEV dd2 dd_ln2() { return {0x1.62e42fefa39efp-1, 0x1.abc9e3b39803fp-56}; }
+
+DD_HOSTDEV dd2 dd_two_pi() { return {0x1.921fb54442d18p+2, 0x1.1a62633145c07p-52}; }
+
+DD_HOSTDEV dd2 dd_pi_over_2() { return {0x1.921fb54442d18p+0, 0x1.1a62633145c07p-54}; }
+
+DD_HOSTDEV dd2 dd_pi_over_16() { return {0x1.921fb54442d18p-3, 0x1.1a62633145c07p-57}; }
+
+DD_HOSTDEV dd2 dd_inv_two_pi() { return {0x1.45f306dc9c883p-3, -0x1.6b01ec5417056p-57}; }
+
+DD_HOSTDEV dd2 dd_sin_pi16(int i) {
+  const dd2 table[5] = {
+    {0.0, 0.0},
+    {0x1.8f8b83c69a60bp-3, -0x1.26d19b9ff8d82p-57},
+    {0x1.87de2a6aea963p-2, -0x1.72cedd3d5a610p-57},
+    {0x1.1c73b39ae68c8p-1, 0x1.b25dd267f6600p-55},
+    {0x1.6a09e667f3bcdp-1, -0x1.bdd3413b26456p-55},
+  };
+  return table[i];
+}
+
+DD_HOSTDEV dd2 dd_cos_pi16(int i) {
+  const dd2 table[5] = {
+    {1.0, 0.0},
+    {0x1.f6297cff75cb0p-1, 0x1.562172a361fd3p-56},
+    {0x1.d906bcf328d46p-1, 0x1.457e610231ac2p-56},
+    {0x1.a9b66290ea1a3p-1, 0x1.9f630e8b6dac8p-60},
+    {0x1.6a09e667f3bcdp-1, -0x1.bdd3413b26456p-55},
+  };
+  return table[i];
+}
+
+DD_HOSTDEV dd2 dd_inv_fact(int i) {
+  const dd2 table[21] = {
+    {1.0, 0.0},
+    {1.0, 0.0},
+    {0.5, 0.0},
+    {0x1.5555555555555p-3, 0x1.5555555555555p-57},
+    {0x1.5555555555555p-5, 0x1.5555555555555p-59},
+    {0x1.1111111111111p-7, 0x1.1111111111111p-63},
+    {0x1.6c16c16c16c17p-10, -0x1.f49f49f49f49fp-65},
+    {0x1.a01a01a01a01ap-13, 0x1.a01a01a01a01ap-73},
+    {0x1.a01a01a01a01ap-16, 0x1.a01a01a01a01ap-76},
+    {0x1.71de3a556c734p-19, -0x1.c154f8ddc6c00p-73},
+    {0x1.27e4fb7789f5cp-22, 0x1.cbbc05b4fa99ap-76},
+    {0x1.ae64567f544e4p-26, -0x1.c062e06d1f209p-80},
+    {0x1.1eed8eff8d898p-29, -0x1.2aec959e14c06p-83},
+    {0x1.6124613a86d09p-33, 0x1.f28e0cc748ebep-87},
+    {0x1.93974a8c07c9dp-37, 0x1.05d6f8a2efd1fp-92},
+    {0x1.ae7f3e733b81fp-41, 0x1.1d8656b0ee8cbp-97},
+    {0x1.ae7f3e733b81fp-45, 0x1.1d8656b0ee8cbp-101},
+    {0x1.952c77030ad4ap-49, 0x1.ac981465ddc6cp-103},
+    {0x1.6827863b97d97p-53, 0x1.eec01221a8b0bp-107},
+    {0x1.2f49b46814157p-57, 0x1.2650f61dbdcb4p-112},
+    {0x1.e542ba4020225p-62, 0x1.ea72b4afe3c2fp-120},
+  };
+  return table[i];
+}
+
+constexpr double kExpUnderflow = -746.0;
+constexpr double kTanhSaturation = 40.0;
+constexpr double kSinhSmall = 0.05;
+
+DD_HOSTDEV dd2 dd_half(const dd2& x) { return {x.hi * 0.5, x.lo * 0.5}; }
+DD_HOSTDEV dd2 dd_twice(const dd2& x) { return {x.hi * 2.0, x.lo * 2.0}; }
+
+DD_HOSTDEV dd2 dd_exp(const dd2& x) {
+  double m = nearbyint(x.hi / dd_ln2().hi);
+  if (isnan(m)) {
+    m = 0.0;
+  }
+  if (m > 1100.0) m = 1100.0;
+  if (m < -1100.0) m = -1100.0;
+  dd2 r = dd_sub(x, dd_mul_d(dd_ln2(), m));
+  r = {r.hi * (1.0 / 512.0), r.lo * (1.0 / 512.0)};
+  dd2 p = dd_mul(r, r);
+  dd2 s = dd_add(r, dd_half(p));
+  for (int i = 3; i <= 10; ++i) {
+    p = dd_mul(p, r);
+    s = dd_add(s, dd_mul(p, dd_inv_fact(i)));
+  }
+  for (int i = 0; i < 9; ++i) {
+    s = dd_add(dd_mul(s, s), dd_twice(s));
+  }
+  s = dd_add_d(s, 1.0);
+  int mi = static_cast<int>(m);
+  dd2 out{ldexp(s.hi, mi), ldexp(s.lo, mi)};
+  if (x.hi < kExpUnderflow) {
+    out = {0.0, 0.0};
+  }
+  return out;
+}
+
+DD_HOSTDEV dd2 dd_log(const dd2& x) {
+  if (x.hi == 0.0) {
+    return {-INFINITY, 0.0};
+  }
+  if (isinf(x.hi) && x.hi > 0.0) {
+    return {INFINITY, 0.0};
+  }
+  double y0 = log(x.hi);
+  dd2 y{y0, 0.0};
+  dd2 e = dd_exp(dd_neg(y));
+  return dd_add(y, dd_add_d(dd_mul(x, e), -1.0));
+}
+
+DD_HOSTDEV dd2 dd_sin_taylor(const dd2& t) {
+  dd2 t2 = dd_mul(t, t);
+  dd2 p = dd_mul(t, t2);
+  dd2 s = dd_sub(t, dd_mul(p, dd_inv_fact(3)));
+  bool negative = false;
+  for (int i = 5; i < 20; i += 2) {
+    p = dd_mul(p, t2);
+    dd2 term = dd_mul(p, dd_inv_fact(i));
+    s = negative ? dd_sub(s, term) : dd_add(s, term);
+    negative = !negative;
+  }
+  return s;
+}
+
+DD_HOSTDEV void dd_sincos(const dd2& x, dd2& sin_x, dd2& cos_x) {
+  double q = nearbyint(dd_mul(x, dd_inv_two_pi()).hi);
+  dd2 z = dd_sub(x, dd_mul_d(dd_two_pi(), q));
+  double j = nearbyint(z.hi / dd_pi_over_2().hi);
+  dd2 r = dd_sub(z, dd_mul_d(dd_pi_over_2(), j));
+  double k2 = nearbyint(r.hi / dd_pi_over_16().hi);
+  dd2 t = dd_sub(r, dd_mul_d(dd_pi_over_16(), k2));
+
+  dd2 st = dd_sin_taylor(t);
+  dd2 ct = dd_sqrt(dd_add_d(dd_neg(dd_mul(st, st)), 1.0));
+
+  double ka_f = isnan(k2) ? 0.0 : fabs(k2);
+  int ka = ka_f > 4.0 ? 4 : static_cast<int>(ka_f);
+  double sgn = (k2 > 0.0) - (k2 < 0.0);
+  dd2 u = dd_cos_pi16(ka);
+  dd2 v{dd_sin_pi16(ka).hi * sgn, dd_sin_pi16(ka).lo * sgn};
+
+  dd2 s1 = dd_add(dd_mul(u, st), dd_mul(v, ct));
+  dd2 c1 = dd_sub(dd_mul(u, ct), dd_mul(v, st));
+
+  if (j == 1.0) {
+    sin_x = c1;
+    cos_x = dd_neg(s1);
+  } else if (j == -1.0) {
+    sin_x = dd_neg(c1);
+    cos_x = s1;
+  } else if (j == 2.0 || j == -2.0) {
+    sin_x = dd_neg(s1);
+    cos_x = dd_neg(c1);
+  } else {
+    sin_x = s1;
+    cos_x = c1;
+  }
+}
+
+DD_HOSTDEV dd2 dd_sin(const dd2& x) {
+  dd2 s, c;
+  dd_sincos(x, s, c);
+  return s;
+}
+
+DD_HOSTDEV dd2 dd_cos(const dd2& x) {
+  dd2 s, c;
+  dd_sincos(x, s, c);
+  return c;
+}
+
+DD_HOSTDEV dd2 dd_tan(const dd2& x) {
+  dd2 s, c;
+  dd_sincos(x, s, c);
+  return dd_div(s, c);
+}
+
+DD_HOSTDEV dd2 dd_sinh_taylor(const dd2& t) {
+  dd2 t2 = dd_mul(t, t);
+  dd2 p = dd_mul(t, t2);
+  dd2 s = dd_add(t, dd_mul(p, dd_inv_fact(3)));
+  for (int i = 5; i < 18; i += 2) {
+    p = dd_mul(p, t2);
+    s = dd_add(s, dd_mul(p, dd_inv_fact(i)));
+  }
+  return s;
+}
+
+DD_HOSTDEV dd2 dd_sinh(const dd2& x) {
+  if (x.hi > 709.79) {
+    return {INFINITY, 0.0};
+  }
+  if (x.hi < -709.79) {
+    return {-INFINITY, 0.0};
+  }
+  if (fabs(x.hi) <= kSinhSmall) {
+    return dd_sinh_taylor(x);
+  }
+  dd2 e = dd_exp(x);
+  dd2 recip = dd_div({1.0, 0.0}, e);
+  return dd_half(dd_sub(e, recip));
+}
+
+DD_HOSTDEV dd2 dd_cosh(const dd2& x) {
+  if (fabs(x.hi) > 709.79) {
+    return {INFINITY, 0.0};
+  }
+  dd2 e = dd_exp(x);
+  dd2 recip = dd_div({1.0, 0.0}, e);
+  return dd_half(dd_add(e, recip));
+}
+
+DD_HOSTDEV dd2 dd_tanh(const dd2& x) {
+  if (fabs(x.hi) >= kTanhSaturation) {
+    double sgn = (x.hi > 0.0) - (x.hi < 0.0);
+    return {sgn, 0.0};
+  }
+  if (fabs(x.hi) <= kSinhSmall) {
+    dd2 s = dd_sinh_taylor(x);
+    dd2 c = dd_sqrt(dd_add_d(dd_mul(s, s), 1.0));
+    return dd_div(s, c);
+  }
+  dd2 e = dd_exp(x);
+  dd2 recip = dd_div({1.0, 0.0}, e);
+  return dd_div(dd_sub(e, recip), dd_add(e, recip));
+}
+
+DD_HOSTDEV dd2 dd_rsqrt(const dd2& x) {
+  if (x.hi == 0.0) {
+    return {INFINITY, 0.0};
+  }
+  double y0 = 1.0 / sqrt(x.hi);
+  dd2 y{y0, 0.0};
+  dd2 resid = dd_add_d(dd_neg(dd_mul(x, dd_mul(y, y))), 1.0);
+  return dd_add(y, dd_mul(y, dd_half(resid)));
+}
+
+DD_HOSTDEV dd2 dd_pow(const dd2& x, const dd2& y) {
+  return dd_exp(dd_mul(y, dd_log(x)));
+}
+
 // Comparison modes shared with the python wrapper: keep in sync with
 // core.py (_CMP_MODES).
 enum CmpMode : int64_t { kEq = 0, kNe = 1, kLt = 2, kLe = 3, kGt = 4, kGe = 5 };
@@ -231,6 +475,36 @@ struct AddDOp {
 };
 struct MulDOp {
   DD_HOSTDEV dd2 operator()(const dd2& x, double d) const { return dd_mul_d(x, d); }
+};
+struct ExpOp {
+  DD_HOSTDEV dd2 operator()(const dd2& x) const { return dd_exp(x); }
+};
+struct LogOp {
+  DD_HOSTDEV dd2 operator()(const dd2& x) const { return dd_log(x); }
+};
+struct SinOp {
+  DD_HOSTDEV dd2 operator()(const dd2& x) const { return dd_sin(x); }
+};
+struct CosOp {
+  DD_HOSTDEV dd2 operator()(const dd2& x) const { return dd_cos(x); }
+};
+struct TanOp {
+  DD_HOSTDEV dd2 operator()(const dd2& x) const { return dd_tan(x); }
+};
+struct SinhOp {
+  DD_HOSTDEV dd2 operator()(const dd2& x) const { return dd_sinh(x); }
+};
+struct CoshOp {
+  DD_HOSTDEV dd2 operator()(const dd2& x) const { return dd_cosh(x); }
+};
+struct TanhOp {
+  DD_HOSTDEV dd2 operator()(const dd2& x) const { return dd_tanh(x); }
+};
+struct RsqrtOp {
+  DD_HOSTDEV dd2 operator()(const dd2& x) const { return dd_rsqrt(x); }
+};
+struct PowOp {
+  DD_HOSTDEV dd2 operator()(const dd2& x, const dd2& y) const { return dd_pow(x, y); }
 };
 
 }  // namespace torch_dd

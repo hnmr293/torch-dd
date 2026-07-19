@@ -86,7 +86,9 @@ def _register_fakes() -> None:
         return torch.empty_like(ah), torch.empty_like(al)
 
     for name in ("add_dd", "sub_dd", "mul_dd", "div_dd", "add_dd_d", "mul_dd_d",
-                 "neg_dd", "abs_dd", "sqrt_dd"):
+                 "neg_dd", "abs_dd", "sqrt_dd", "exp_dd", "log_dd", "sin_dd",
+                 "cos_dd", "tan_dd", "sinh_dd", "cosh_dd", "tanh_dd",
+                 "rsqrt_dd", "pow_dd"):
         torch.library.register_fake(f"torch_dd::{name}")(pair)
 
     @torch.library.register_fake("torch_dd::cmp_dd")
