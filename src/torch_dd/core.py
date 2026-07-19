@@ -129,6 +129,88 @@ def abs(x: DD) -> DD:  # noqa: A001 - named after torch.abs
     )
 
 
+# ---------------------------------------------------------------- math
+
+
+def sqrt(x: DD) -> DD:
+    """Square root: one Newton step from a float64 seed (QD algorithm).
+
+    Follows torch semantics for special values: sqrt of a negative value is nan.
+    """
+    _require_f64(x.hi, x.lo)
+    inv = 1.0 / torch.sqrt(x.hi)
+    ax = x.hi * inv
+    diff = sub(x, DD(*two_prod(ax, ax)))
+    corr = diff.hi * (inv * 0.5)
+    s_hi, s_lo = two_sum(ax, corr)
+    # sqrt(0) must be 0, but the Newton step computes 0 * inf = nan there.
+    zero = x.hi == 0
+    s_hi = torch.where(zero, torch.zeros_like(s_hi), s_hi)
+    s_lo = torch.where(zero, torch.zeros_like(s_lo), s_lo)
+    return DD(s_hi, s_lo)
+
+
+# ---------------------------------------------------------------- reductions
+
+
+def sum(x: DD, dim: int | None = None, keepdim: bool = False) -> DD:
+    """Sum via pairwise (tree) reduction of DD additions.
+
+    The rounding error grows with O(log n) DD additions instead of the O(n)
+    float64 roundings of a sequential sum.
+    """
+    _require_f64(x.hi, x.lo)
+    if dim is None:
+        total = _tree_sum(DD(x.hi.reshape(-1), x.lo.reshape(-1)), 0)
+        return DD(total.hi.reshape(()), total.lo.reshape(()))
+    d = dim % x.hi.dim()
+    total = _tree_sum(x, d)
+    if keepdim:
+        return total
+    return DD(total.hi.squeeze(d), total.lo.squeeze(d))
+
+
+def _tree_sum(x: DD, d: int) -> DD:
+    """Reduce dimension d to size 1 by repeatedly adding the two halves."""
+    n = x.hi.size(d)
+    if n == 0:
+        shape = list(x.hi.shape)
+        shape[d] = 1
+        zero = x.hi.new_zeros(shape)
+        return DD(zero, torch.zeros_like(zero))
+    acc = x
+    while n > 1:
+        m = (n + 1) // 2
+        first = DD(acc.hi.narrow(d, 0, m), acc.lo.narrow(d, 0, m))
+        second_hi = acc.hi.narrow(d, m, n - m)
+        second_lo = acc.lo.narrow(d, m, n - m)
+        if n - m < m:
+            pad_shape = list(second_hi.shape)
+            pad_shape[d] = m - (n - m)
+            pad = second_hi.new_zeros(pad_shape)
+            second_hi = torch.cat([second_hi, pad], dim=d)
+            second_lo = torch.cat([second_lo, torch.zeros_like(pad)], dim=d)
+        acc = add(first, DD(second_hi, second_lo))
+        n = m
+    return acc
+
+
+def mm(x: DD, y: DD) -> DD:
+    """2-D matrix multiply as broadcasted DD products plus a tree-sum.
+
+    Materializes the full (n, k, m) product tensor: memory-heavy, but keeps
+    DD accuracy. Meant to be replaced by fused kernels in a later phase.
+    """
+    _require_f64(x.hi, x.lo, y.hi, y.lo)
+    if x.hi.dim() != 2 or y.hi.dim() != 2:
+        raise ValueError("mm expects 2-D operands")
+    prod = mul(
+        DD(x.hi.unsqueeze(2), x.lo.unsqueeze(2)),
+        DD(y.hi.unsqueeze(0), y.lo.unsqueeze(0)),
+    )
+    return sum(prod, dim=1)
+
+
 # ---------------------------------------------------------------- comparisons
 
 # For normalized DDs, |lo| <= ulp(hi)/2, so lexicographic comparison

@@ -35,8 +35,10 @@ def rand_dd(n, gen, emin, emax, device):
 
 
 def dd_to_mp(x):
-    """Convert a DD (on any device) to a list of mpf values. Float-to-mpf is exact."""
-    return [mpf(h) + mpf(l) for h, l in zip(x.hi.cpu().tolist(), x.lo.cpu().tolist())]
+    """Convert a DD (any device/shape, flattened) to a list of exact mpf values."""
+    his = x.hi.reshape(-1).cpu().tolist()
+    los = x.lo.reshape(-1).cpu().tolist()
+    return [mpf(h) + mpf(l) for h, l in zip(his, los)]
 
 
 def assert_close_mp(x, refs, tol):

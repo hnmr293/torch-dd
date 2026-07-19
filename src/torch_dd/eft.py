@@ -7,6 +7,13 @@ contraction into FMA, common-subexpression elimination) destroys the error
 terms and MUST NOT be done. Eager execution preserves this assumption
 because every operation runs as an independent kernel.
 
+Under torch.compile, the CUDA/Triton backend contracts mul+add chains into
+FMA by default (ptxas fp fusion), which silently breaks two_prod. Set
+``torch._inductor.config.emulate_precision_casts = True`` (this drives
+Triton's ``enable_fp_fusion=False`` on torch 2.13) before compiling
+functions built on this module. The Inductor CPU backend compiles with
+``-ffp-contract=off`` by default and is safe.
+
 References:
     - T. J. Dekker, "A floating-point technique for extending the available
       precision", Numerische Mathematik 18 (1971).
