@@ -113,24 +113,70 @@ __global__ void sum_rows_kernel(const double* ah, const double* al, double* oh,
   }
 }
 
-// One thread per output element; consecutive threads read consecutive
-// columns of B, so the B loads are coalesced and A is warp-broadcast.
-__global__ void mm_kernel(const double* ah, const double* al, const double* bh,
-                          const double* bl, double* oh, double* ol, int64_t n,
-                          int64_t k, int64_t m) {
-  int64_t total = n * m;
-  int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
-  for (int64_t idx = blockIdx.x * static_cast<int64_t>(blockDim.x) + threadIdx.x;
-       idx < total; idx += stride) {
-    int64_t i = idx / m;
-    int64_t j = idx % m;
-    dd2 acc{0.0, 0.0};
-    for (int64_t kk = 0; kk < k; ++kk) {
-      acc = dd_add(acc, dd_mul(dd2{ah[i * k + kk], al[i * k + kk]},
-                               dd2{bh[kk * m + j], bl[kk * m + j]}));
+// Tiled matmul: 32x32 output tile per block, 16x16 threads computing 2x2
+// outputs each, with shared-memory staging of A and B tiles. Out-of-range
+// tile slots are zero-padded, which is an exact no-op for the DD
+// accumulation. The per-(i, j) accumulation order over kk is unchanged
+// (tiles ascending, kk within a tile ascending).
+constexpr int kTileDim = 32;
+constexpr int kTileK = 16;
+
+__global__ void mm_tiled_kernel(const double* ah, const double* al,
+                                const double* bh, const double* bl, double* oh,
+                                double* ol, int64_t n, int64_t k, int64_t m) {
+  __shared__ double as_hi[kTileDim][kTileK];
+  __shared__ double as_lo[kTileDim][kTileK];
+  __shared__ double bs_hi[kTileK][kTileDim];
+  __shared__ double bs_lo[kTileK][kTileDim];
+
+  const int64_t row0 = static_cast<int64_t>(blockIdx.y) * kTileDim;
+  const int64_t col0 = static_cast<int64_t>(blockIdx.x) * kTileDim;
+  const int tid = threadIdx.y * blockDim.x + threadIdx.x;
+  const int r_base = threadIdx.y * 2;
+  const int c_base = threadIdx.x * 2;
+
+  dd2 acc[2][2] = {};
+  for (int64_t kk0 = 0; kk0 < k; kk0 += kTileK) {
+    for (int idx = tid; idx < kTileDim * kTileK; idx += kTileDim * kTileDim / 4) {
+      int r = idx / kTileK;
+      int c = idx % kTileK;
+      int64_t gi = row0 + r;
+      int64_t gk = kk0 + c;
+      bool ok = gi < n && gk < k;
+      as_hi[r][c] = ok ? ah[gi * k + gk] : 0.0;
+      as_lo[r][c] = ok ? al[gi * k + gk] : 0.0;
     }
-    oh[idx] = acc.hi;
-    ol[idx] = acc.lo;
+    for (int idx = tid; idx < kTileK * kTileDim; idx += kTileDim * kTileDim / 4) {
+      int r = idx / kTileDim;
+      int c = idx % kTileDim;
+      int64_t gk = kk0 + r;
+      int64_t gj = col0 + c;
+      bool ok = gk < k && gj < m;
+      bs_hi[r][c] = ok ? bh[gk * m + gj] : 0.0;
+      bs_lo[r][c] = ok ? bl[gk * m + gj] : 0.0;
+    }
+    __syncthreads();
+    for (int kk = 0; kk < kTileK; ++kk) {
+      const dd2 a0{as_hi[r_base][kk], as_lo[r_base][kk]};
+      const dd2 a1{as_hi[r_base + 1][kk], as_lo[r_base + 1][kk]};
+      const dd2 b0{bs_hi[kk][c_base], bs_lo[kk][c_base]};
+      const dd2 b1{bs_hi[kk][c_base + 1], bs_lo[kk][c_base + 1]};
+      acc[0][0] = dd_add_sloppy(acc[0][0], dd_mul(a0, b0));
+      acc[0][1] = dd_add_sloppy(acc[0][1], dd_mul(a0, b1));
+      acc[1][0] = dd_add_sloppy(acc[1][0], dd_mul(a1, b0));
+      acc[1][1] = dd_add_sloppy(acc[1][1], dd_mul(a1, b1));
+    }
+    __syncthreads();
+  }
+  for (int ri = 0; ri < 2; ++ri) {
+    for (int cj = 0; cj < 2; ++cj) {
+      int64_t gi = row0 + r_base + ri;
+      int64_t gj = col0 + c_base + cj;
+      if (gi < n && gj < m) {
+        oh[gi * m + gj] = acc[ri][cj].hi;
+        ol[gi * m + gj] = acc[ri][cj].lo;
+      }
+    }
   }
 }
 
@@ -225,7 +271,9 @@ std::tuple<Tensor, Tensor> mm_cuda(const Tensor& ah, const Tensor& al,
   Tensor oh = at::empty({n, m}, ah.options());
   Tensor ol = at::empty({n, m}, ah.options());
   if (n * m > 0) {
-    mm_kernel<<<blocks_for(n * m), kThreads, 0, at::cuda::getCurrentCUDAStream()>>>(
+    dim3 block(kTileDim / 2, kTileDim / 2);
+    dim3 grid((m + kTileDim - 1) / kTileDim, (n + kTileDim - 1) / kTileDim);
+    mm_tiled_kernel<<<grid, block, 0, at::cuda::getCurrentCUDAStream()>>>(
         ah.const_data_ptr<double>(), al.const_data_ptr<double>(),
         bh.const_data_ptr<double>(), bl.const_data_ptr<double>(),
         oh.mutable_data_ptr<double>(), ol.mutable_data_ptr<double>(), n, k, m);

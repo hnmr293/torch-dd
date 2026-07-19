@@ -149,17 +149,28 @@ std::tuple<Tensor, Tensor> mm_cpu(const Tensor& ah, const Tensor& al,
   const double* pbl = bl.const_data_ptr<double>();
   double* poh = oh.mutable_data_ptr<double>();
   double* pol = ol.mutable_data_ptr<double>();
-  at::parallel_for(0, n * m, 1, [&](int64_t begin, int64_t end) {
-    for (int64_t idx = begin; idx < end; ++idx) {
-      int64_t i = idx / m;
-      int64_t j = idx % m;
-      dd2 acc{0.0, 0.0};
-      for (int64_t kk = 0; kk < k; ++kk) {
-        acc = dd_add(acc, dd_mul(dd2{pah[i * k + kk], pal[i * k + kk]},
-                                 dd2{pbh[kk * m + j], pbl[kk * m + j]}));
+  // i-k-j loop order: the inner j loop is branch-free elementwise DD math
+  // over contiguous rows, which the compiler auto-vectorizes (AVX + FMA).
+  // The per-(i, j) accumulation order over kk is unchanged.
+  at::parallel_for(0, n, 1, [&](int64_t begin, int64_t end) {
+    for (int64_t i = begin; i < end; ++i) {
+      double* oh_row = poh + i * m;
+      double* ol_row = pol + i * m;
+      for (int64_t j = 0; j < m; ++j) {
+        oh_row[j] = 0.0;
+        ol_row[j] = 0.0;
       }
-      poh[idx] = acc.hi;
-      pol[idx] = acc.lo;
+      for (int64_t kk = 0; kk < k; ++kk) {
+        const dd2 a{pah[i * k + kk], pal[i * k + kk]};
+        const double* bh_row = pbh + kk * m;
+        const double* bl_row = pbl + kk * m;
+        for (int64_t j = 0; j < m; ++j) {
+          dd2 r = dd_add_sloppy(dd2{oh_row[j], ol_row[j]},
+                                dd_mul(a, dd2{bh_row[j], bl_row[j]}));
+          oh_row[j] = r.hi;
+          ol_row[j] = r.lo;
+        }
+      }
     }
   });
   return {oh, ol};
@@ -187,7 +198,7 @@ TORCH_LIBRARY_IMPL(torch_dd, CPU, m) {
   m.impl("add_dd", torch_dd::binary_cpu_impl<torch_dd::AddOp>);
   m.impl("sub_dd", torch_dd::binary_cpu_impl<torch_dd::SubOp>);
   m.impl("mul_dd", torch_dd::binary_cpu_impl<torch_dd::MulOp>);
-  m.impl("div_dd", torch_dd::binary_cpu_impl<torch_dd::DivOp>);
+  m.impl("div_dd", torch_dd::binary_cpu_impl<torch_dd::DivLongOp>);
   m.impl("add_dd_d", torch_dd::scalar_cpu_impl<torch_dd::AddDOp>);
   m.impl("mul_dd_d", torch_dd::scalar_cpu_impl<torch_dd::MulDOp>);
   m.impl("neg_dd", torch_dd::unary_cpu_impl<torch_dd::NegOp>);

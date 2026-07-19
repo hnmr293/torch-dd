@@ -160,10 +160,39 @@ def mul_d(x: DD, d: Tensor) -> DD:
 
 
 def div(x: DD, y: DD) -> DD:
-    """Division (accurate variant: long division with three refinement steps)."""
+    """Division. The algorithm is chosen per device, mirroring the native
+    kernels bit-for-bit and following measured performance:
+
+    - CUDA: reciprocal + Newton correction (DWDivDW3 scheme, Joldes-Muller-
+      Popescu 2017, proven bound 9.8 * 2**-106 for the closely related
+      formulation). One float64 divide instead of three serially dependent
+      ones — ~2x faster where divides are expensive instruction sequences.
+      Both operands are pre-scaled by an exact power of two taken from the
+      exponent field of y.hi (built with integer bit operations; Inductor's
+      CPU backend miscompiles vectorized frexp/ldexp on torch 2.13), which
+      cancels in the quotient but keeps the Newton correction terms out of
+      the subnormal range for any magnitude of y. (1.0 - p) - e with an
+      exact Dekker two_prod equals the kernel's fma(-ys.hi, t, 1.0)
+      bit-for-bit because p is within [0.5, 2] of 1 (Sterbenz).
+    - CPU (and other devices): long division with three refinement steps
+      (QD accurate variant) — float64 divides are pipelined/vectorized on
+      CPU and this measures ~30% faster than the reciprocal scheme there.
+    """
     _require_f64(x.hi, x.lo, y.hi, y.lo)
     if _use_native(x.hi, y.hi):
         return DD(*torch.ops.torch_dd.div_dd(*_bc2(x, y)))
+    if x.hi.is_cuda:
+        bits = y.hi.contiguous().view(torch.int64)
+        exp = torch.clamp(((bits >> 52) & 0x7FF) - 1022, max=1022)
+        scale = ((1023 - exp) << 52).view(torch.float64)
+        xs = DD(x.hi * scale, x.lo * scale)
+        ys = DD(y.hi * scale, y.lo * scale)
+        t = 1.0 / ys.hi
+        p, e = two_prod(ys.hi, t)
+        r_hi = (1.0 - p) - e
+        r_lo = -(ys.lo * t)
+        m = add_d(mul_d(DD(*two_sum(r_hi, r_lo)), t), t)
+        return mul(xs, m)
     q1 = x.hi / y.hi
     r = sub(x, mul_d(y, q1))
     q2 = r.hi / y.hi
@@ -299,7 +328,10 @@ def mm(x: DD, y: DD) -> DD:
     """2-D matrix multiply in DD precision.
 
     The pure-torch path materializes the full (n, k, m) product tensor and
-    tree-sums it; the native path accumulates per output element.
+    tree-sums it; the native path accumulates per output element using the
+    sloppy DD addition (QD default), whose error stays within the
+    O(k * 2**-105 * sum|a_ik * b_kj|) contract while roughly halving the
+    fp64 instruction count of the accumulation.
     """
     _require_f64(x.hi, x.lo, y.hi, y.lo)
     if x.hi.dim() != 2 or y.hi.dim() != 2:

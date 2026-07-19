@@ -60,6 +60,20 @@ DD_HOSTDEV dd2 dd_add(const dd2& x, const dd2& y) {
   return r;
 }
 
+// Sloppy addition (QD library default): 11 fp64 ops vs 20 for the accurate
+// variant. Error is O(2**-106 * (|x| + |y|)) — absolute in the operand
+// magnitudes rather than relative to the result — which matches the
+// sum-of-|terms| error bounds used for dot-product accumulation. Used only
+// inside mm, where the profile shows the FP64 pipe is the bottleneck.
+DD_HOSTDEV dd2 dd_add_sloppy(const dd2& x, const dd2& y) {
+  double s, e;
+  two_sum(x.hi, y.hi, s, e);
+  e = e + (x.lo + y.lo);
+  dd2 r;
+  quick_two_sum(s, e, r.hi, r.lo);
+  return r;
+}
+
 DD_HOSTDEV dd2 dd_neg(const dd2& x) { return {-x.hi, -x.lo}; }
 
 DD_HOSTDEV dd2 dd_sub(const dd2& x, const dd2& y) { return dd_add(x, dd_neg(y)); }
@@ -93,7 +107,35 @@ DD_HOSTDEV dd2 dd_mul_d(const dd2& x, double d) {
   return r;
 }
 
-DD_HOSTDEV dd2 dd_div(const dd2& x, const dd2& y) {
+// Exact power-of-two scale 2**-e from the exponent field of y_hi, clamped
+// so the scale stays a normal number. Mirrors the integer bit computation
+// of the python path exactly (frexp/ldexp are avoided there because
+// Inductor's CPU backend miscompiles their vectorized pattern).
+DD_HOSTDEV double dd_div_scale(double y_hi) {
+#if defined(__CUDA_ARCH__)
+  long long bits = __double_as_longlong(y_hi);
+#else
+  long long bits;
+  __builtin_memcpy(&bits, &y_hi, sizeof(bits));
+#endif
+  long long e = ((bits >> 52) & 0x7FF) - 1022;
+  if (e > 1022) {
+    e = 1022;
+  }
+  long long sbits = (1023 - e) << 52;
+#if defined(__CUDA_ARCH__)
+  return __longlong_as_double(sbits);
+#else
+  double s;
+  __builtin_memcpy(&s, &sbits, sizeof(s));
+  return s;
+#endif
+}
+
+// Long division with three refinement steps (QD accurate variant). Used on
+// CPU, where float64 divides are pipelined/vectorized and this measures
+// ~30% faster than the reciprocal scheme below.
+DD_HOSTDEV dd2 dd_div_long(const dd2& x, const dd2& y) {
   double q1 = x.hi / y.hi;
   dd2 r = dd_sub(x, dd_mul_d(y, q1));
   double q2 = r.hi / y.hi;
@@ -102,6 +144,26 @@ DD_HOSTDEV dd2 dd_div(const dd2& x, const dd2& y) {
   double qh, ql;
   quick_two_sum(q1, q2, qh, ql);
   return dd_add_d({qh, ql}, q3);
+}
+
+// Reciprocal + Newton correction (DWDivDW3 scheme). One float64 divide
+// instead of three serially dependent ones — a ~2x win on CUDA, where
+// float64 divides are expensive instruction sequences. Operands are
+// pre-scaled by an exact power of two so the quotient is unchanged while
+// the Newton correction terms stay out of the subnormal range for any
+// magnitude of y. fma(-ys.hi, t, 1.0) is bit-identical to the python
+// path's (1.0 - p) - e with Dekker two_prod.
+DD_HOSTDEV dd2 dd_div(const dd2& x, const dd2& y) {
+  double s = dd_div_scale(y.hi);
+  dd2 xs{x.hi * s, x.lo * s};
+  dd2 ys{y.hi * s, y.lo * s};
+  double t = 1.0 / ys.hi;
+  double r_hi = fma(-ys.hi, t, 1.0);
+  double r_lo = -(ys.lo * t);
+  double e_hi, e_lo;
+  two_sum(r_hi, r_lo, e_hi, e_lo);
+  dd2 m = dd_add_d(dd_mul_d({e_hi, e_lo}, t), t);
+  return dd_mul(xs, m);
 }
 
 DD_HOSTDEV dd2 dd_sqrt(const dd2& x) {
@@ -151,6 +213,9 @@ struct MulOp {
 };
 struct DivOp {
   DD_HOSTDEV dd2 operator()(const dd2& x, const dd2& y) const { return dd_div(x, y); }
+};
+struct DivLongOp {
+  DD_HOSTDEV dd2 operator()(const dd2& x, const dd2& y) const { return dd_div_long(x, y); }
 };
 struct NegOp {
   DD_HOSTDEV dd2 operator()(const dd2& x) const { return dd_neg(x); }
