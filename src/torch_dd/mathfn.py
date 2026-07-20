@@ -291,6 +291,119 @@ def pow(x: DD, y: DD) -> DD:  # noqa: A001 - named after torch.pow
     return exp(core.mul(y, log(x)))
 
 
+def softmax(x: DD, dim: int) -> DD:
+    """Numerically stable softmax: shift by the row max before exp."""
+    m = core.amax(x, dim=dim, keepdim=True)
+    e = exp(core.sub(x, m))
+    return core.div(e, core.sum(e, dim=dim, keepdim=True))
+
+
+def log_softmax(x: DD, dim: int) -> DD:
+    m = core.amax(x, dim=dim, keepdim=True)
+    xs = core.sub(x, m)
+    return core.sub(xs, log(core.sum(exp(xs), dim=dim, keepdim=True)))
+
+
+_ERF_TAYLOR_LIMIT = 1.0
+_ERF_CHEB_LIMIT = 2.5
+_ERF_TAYLOR_TERMS = 32
+_ERFC_CF_TERMS = 120
+
+
+def _erf_taylor(x: DD) -> DD:
+    """erf for |x| <= 2.5: (2/sqrt(pi)) * sum (-1)^n x^(2n+1) / (n! (2n+1)).
+
+    At |x| = 2.5 the largest term is ~16, so the alternating sum loses only
+    ~4 bits, and 64 terms push the truncation below 2**-110.
+    """
+    x2 = core.mul(x, x)
+    p = x  # x**(2n+1) / n!, maintained incrementally with exact DD steps
+    s = x
+    negative = True
+    for n in range(1, _ERF_TAYLOR_TERMS):
+        p = core.div(
+            core.mul(p, x2), DD(torch.full_like(x.hi, float(n)), torch.zeros_like(x.hi))
+        )
+        term = core.div(
+            p, DD(torch.full_like(x.hi, float(2 * n + 1)), torch.zeros_like(x.hi))
+        )
+        s = core.sub(s, term) if negative else core.add(s, term)
+        negative = not negative
+    return core.mul(s, _const(dd_const.TWO_OVER_SQRT_PI, x.hi))
+
+
+def _erfc_cf(x: DD) -> DD:
+    """erfc for x >= 2.5 via the Laplace continued fraction, evaluated
+    backward with a fixed depth: erfc(x) = exp(-x**2) / (sqrt(pi) x b),
+    b = 1 + q1/(1 + q2/(1 + ...)), q_n = n / (2 x**2)."""
+    inv_2x2 = core.div(
+        DD(torch.full_like(x.hi, 0.5), torch.zeros_like(x.hi)), core.mul(x, x)
+    )
+    b = DD(torch.ones_like(x.hi), torch.zeros_like(x.hi))
+    for n in range(_ERFC_CF_TERMS, 0, -1):
+        q = core.mul_d(inv_2x2, torch.full_like(x.hi, float(n)))
+        b = core.add_d(core.div(q, b), torch.ones_like(x.hi))
+    e = exp(core.neg(core.mul(x, x)))
+    denom = core.mul(core.mul(b, x), _const(dd_const.SQRT_PI, x.hi))
+    return core.div(e, denom)
+
+
+def _erfcx_cheb(y: DD) -> DD:
+    """erfcx = erfc * exp(x**2) on [1, 2.5] via Clenshaw over the DD
+    Chebyshev coefficients in dd_const (truncation tail ~7e-60)."""
+    scale = DD(torch.full_like(y.hi, 0.75), torch.zeros_like(y.hi))
+    t = core.div(core.add_d(y, torch.full_like(y.hi, -1.75)), scale)
+    two_t = DD(t.hi * 2.0, t.lo * 2.0)
+    zero = torch.zeros_like(y.hi)
+    b1 = DD(zero, zero)
+    b2 = DD(zero, zero)
+    for k in range(len(dd_const.ERFCX_CHEB) - 1, 0, -1):
+        c = _const(dd_const.ERFCX_CHEB[k], y.hi)
+        b0 = core.add(core.sub(core.mul(two_t, b1), b2), c)
+        b2 = b1
+        b1 = b0
+    c0 = _const(dd_const.ERFCX_CHEB[0], y.hi)
+    return core.add(core.sub(core.mul(t, b1), b2), c0)
+
+
+def _erfc_pos(y: DD) -> DD:
+    """erfc for y >= 0: 1 - Taylor below 1, Chebyshev erfcx * exp(-y**2)
+    on [1, 2.5], continued fraction above (underflowing to an exact 0 for
+    very large y through exp)."""
+    one = torch.ones_like(y.hi)
+    y_small = DD(torch.clamp(y.hi, max=_ERF_TAYLOR_LIMIT), y.lo)
+    small = core.add_d(core.neg(_erf_taylor(y_small)), one)
+    y_mid = DD(torch.clamp(y.hi, _ERF_TAYLOR_LIMIT, _ERF_CHEB_LIMIT), y.lo)
+    mid = core.mul(_erfcx_cheb(y_mid), exp(core.neg(core.mul(y_mid, y_mid))))
+    y_big = DD(torch.clamp(y.hi, min=_ERF_CHEB_LIMIT), y.lo)
+    big = _erfc_cf(y_big)
+    r = _where(y.hi <= _ERF_TAYLOR_LIMIT, small, _where(y.hi <= _ERF_CHEB_LIMIT, mid, big))
+    return r
+
+
+def erfc(x: DD) -> DD:
+    """Complementary error function at full DD relative accuracy."""
+    core._require_f64(x.hi, x.lo)
+    pos = _erfc_pos(core.abs(x))
+    two_minus = core.add_d(core.neg(pos), 2.0 * torch.ones_like(x.hi))
+    return _where(x.hi < 0, two_minus, pos)
+
+
+def erf(x: DD) -> DD:
+    """Error function: Taylor below 1, 1 - erfc above (no cancellation
+    there since erfc(1) ~ 0.157)."""
+    core._require_f64(x.hi, x.lo)
+    ax = core.abs(x)
+    small = _erf_taylor(DD(torch.clamp(ax.hi, max=_ERF_TAYLOR_LIMIT), ax.lo))
+    big = core.add_d(
+        core.neg(_erfc_pos(DD(torch.clamp(ax.hi, min=_ERF_TAYLOR_LIMIT), ax.lo))),
+        torch.ones_like(x.hi),
+    )
+    r = _where(ax.hi <= _ERF_TAYLOR_LIMIT, small, big)
+    sgn = torch.sign(x.hi)
+    return DD(r.hi * sgn, r.lo * sgn)
+
+
 def pow_int(x: DD, n: int) -> DD:
     """x**n for integer n by binary exponentiation (valid for any base,
     including negative and zero; n < 0 goes through one DD division).

@@ -27,6 +27,8 @@ from .eft import quick_two_sum, split, two_prod, two_sum
 from .mathfn import (
     cos,
     cosh,
+    erf,
+    erfc,
     exp,
     log,
     pow,  # noqa: A004
@@ -49,6 +51,8 @@ __all__ = [
     "ddtensor",
     "div",
     "eq",
+    "erf",
+    "erfc",
     "exp",
     "from_hilo",
     "from_tensor",

@@ -324,6 +324,64 @@ def _tree_sum(x: DD, d: int) -> DD:
     return acc
 
 
+def _where_dd(cond: Tensor, a: DD, b: DD) -> DD:
+    return DD(torch.where(cond, a.hi, b.hi), torch.where(cond, a.lo, b.lo))
+
+
+def _tree_extreme(x: DD, d: int, largest: bool) -> DD:
+    """Reduce dimension d to size 1 by pairwise max/min (lexicographic)."""
+    n = x.hi.size(d)
+    pad_value = -torch.inf if largest else torch.inf
+    acc = x
+    while n > 1:
+        m = (n + 1) // 2
+        first = DD(acc.hi.narrow(d, 0, m), acc.lo.narrow(d, 0, m))
+        second_hi = acc.hi.narrow(d, m, n - m)
+        second_lo = acc.lo.narrow(d, m, n - m)
+        if n - m < m:
+            pad_shape = list(second_hi.shape)
+            pad_shape[d] = m - (n - m)
+            pad = second_hi.new_full(pad_shape, pad_value)
+            second_hi = torch.cat([second_hi, pad], dim=d)
+            second_lo = torch.cat([second_lo, torch.zeros_like(pad)], dim=d)
+        second = DD(second_hi, second_lo)
+        take = gt(first, second) if largest else lt(first, second)
+        acc = _where_dd(take, first, second)
+        n = m
+    return acc
+
+
+def _extreme(x: DD, dim: int | None, keepdim: bool, largest: bool) -> DD:
+    _require_f64(x.hi, x.lo)
+    if dim is None:
+        total = _tree_extreme(DD(x.hi.reshape(-1), x.lo.reshape(-1)), 0, largest)
+        return DD(total.hi.reshape(()), total.lo.reshape(()))
+    d = dim % x.hi.dim()
+    total = _tree_extreme(x, d, largest)
+    if keepdim:
+        return total
+    return DD(total.hi.squeeze(d), total.lo.squeeze(d))
+
+
+def amax(x: DD, dim: int | None = None, keepdim: bool = False) -> DD:
+    """Maximum in DD precision (lexicographic pairwise reduction)."""
+    return _extreme(x, dim, keepdim, largest=True)
+
+
+def amin(x: DD, dim: int | None = None, keepdim: bool = False) -> DD:
+    """Minimum in DD precision (lexicographic pairwise reduction)."""
+    return _extreme(x, dim, keepdim, largest=False)
+
+
+def mean(x: DD, dim: int | None = None, keepdim: bool = False) -> DD:
+    """Mean: DD sum followed by one full-precision DD division."""
+    _require_f64(x.hi, x.lo)
+    count = x.hi.numel() if dim is None else x.hi.size(dim)
+    total = sum(x, dim=dim, keepdim=keepdim)
+    denom = from_tensor(torch.full((), float(count), dtype=torch.float64, device=x.hi.device))
+    return div(total, denom)
+
+
 def mm(x: DD, y: DD) -> DD:
     """2-D matrix multiply in DD precision.
 
