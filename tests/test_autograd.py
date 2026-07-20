@@ -101,18 +101,6 @@ def test_abs_gradient_at_kink(device):
     assert (y.grad.hi == torch.sign(mixed_hi)).all() and (y.grad.lo == 0).all()
 
 
-# FLAGGED: relu's aten backward is threshold_backward(grad, result, 0), a
-# structured kernel that reaches __torch_dispatch__ as aten.threshold_backward,
-# for which NO DDTensor handler is registered (tensor.py: "autograd for these
-# ops is a later phase"). So relu().backward() currently raises
-# NotImplementedError. xfail(strict) keeps the mathematically correct
-# expectation below unchanged and turns into an XPASS failure the moment a
-# backward handler lands, alerting maintainers -- without softening anything.
-@pytest.mark.xfail(
-    raises=NotImplementedError,
-    strict=True,
-    reason="no aten.threshold_backward handler; relu backward unimplemented",
-)
 def test_relu_gradient_at_kink(device):
     # 異常系/kink: mathematically relu'(x) = 1 for x > 0, 0 for x <= 0, so at the
     # exact kink x == 0 the (sub)gradient is 0 and the leaf gradient of

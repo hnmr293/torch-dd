@@ -301,6 +301,861 @@ def _tanh_backward(func, args, kwargs):
 _HANDLERS[aten.tanh_backward] = _tanh_backward
 
 
+# ---------------------------------------------------------------- activation backward
+#
+# Autograd replays these aten *_backward ops in DD. Each is the analytic
+# derivative of the corresponding forward activation; masks use the hi word
+# (matching torch's float64 branch selection at kinks). The float64 formula
+# constants below mirror ATen's gelu kernels.
+_M_SQRT1_2 = 0.7071067811865476
+_M_2_SQRTPI = 1.1283791670955126
+_GELU_BETA = 0.7978845608028654  # sqrt(2/pi)
+_GELU_KAPPA = 0.044715
+
+
+def _grad_self(args):
+    """(grad_output, self/output) promoted to DD against a shared operand."""
+    like = _find_dd(args[:2])
+    return _promote(args[0], like), _promote(args[1], like)
+
+
+def _zeros_like_dd(x: DD) -> DD:
+    return DD(torch.zeros_like(x.hi), torch.zeros_like(x.lo))
+
+
+def _threshold_backward_h(func, args, kwargs):
+    grad, s = _grad_self(args)
+    return _wrap(core._where_dd(s.hi > float(args[2]), grad, _zeros_like_dd(grad)))
+
+
+def _leaky_relu_backward_h(func, args, kwargs):
+    grad, s = _grad_self(args)
+    neg = core.mul_d(grad, torch.full_like(grad.hi, float(args[2])))
+    return _wrap(core._where_dd(s.hi > 0.0, grad, neg))
+
+
+def _elu_backward_h(func, args, kwargs):
+    # elu_backward(grad, alpha, scale, input_scale, is_result, self_or_result)
+    like = _find_dd([args[0], args[5]])
+    grad = _promote(args[0], like)
+    alpha, scale, input_scale = float(args[1]), float(args[2]), float(args[3])
+    is_result = bool(args[4])
+    sr = _promote(args[5], like)
+    poscoef, negcoef, negiptcoef = scale, alpha * scale, input_scale
+    pos = core.mul_d(grad, torch.full_like(grad.hi, poscoef))
+    if is_result:
+        # y <= 0: dy/dx = (y + negcoef) * negiptcoef
+        neg = core.mul_d(
+            core.add_d(sr, torch.full_like(sr.hi, negcoef)),
+            torch.full_like(sr.hi, negiptcoef),
+        )
+    else:
+        # x <= 0: dy/dx = alpha * scale * input_scale * exp(x * input_scale).
+        # Multiply the factors separately in DD rather than pre-forming the
+        # f64 product alpha*scale, so no precision is lost to constant folding.
+        e = mathfn.exp(core.mul_d(sr, torch.full_like(sr.hi, negiptcoef)))
+        neg = core.mul_d(e, torch.full_like(e.hi, alpha))
+        neg = core.mul_d(neg, torch.full_like(e.hi, scale))
+        neg = core.mul_d(neg, torch.full_like(e.hi, negiptcoef))
+    return _wrap(core._where_dd(sr.hi > 0.0, pos, core.mul(grad, neg)))
+
+
+def _gelu_backward_h(func, args, kwargs):
+    grad, x = _grad_self(args)
+    approximate = kwargs.get("approximate", args[2] if len(args) > 2 else "none")
+    one = torch.ones_like(x.hi)
+    if approximate == "tanh":
+        x2 = core.mul(x, x)
+        x3 = core.mul(x2, x)
+        inner = core.mul_d(
+            core.add(x, core.mul_d(x3, torch.full_like(x.hi, _GELU_KAPPA))),
+            torch.full_like(x.hi, _GELU_BETA),
+        )
+        # 1 +- tanh(inner) via 2*sigmoid(+-2*inner): forming 1 + tanh directly
+        # cancels catastrophically when tanh saturates to -1 (very negative
+        # inner), which is exactly where the derivative is small; the sigmoid
+        # identity keeps the tiny value at full DD accuracy.
+        two_inner = core.mul_d(inner, torch.full_like(x.hi, 2.0))
+        one_plus_t = core.mul_d(_sigmoid_dd(two_inner), torch.full_like(x.hi, 2.0))
+        one_minus_t = core.mul_d(
+            _sigmoid_dd(core.neg(two_inner)), torch.full_like(x.hi, 2.0)
+        )
+        left_d = core.mul_d(one_plus_t, torch.full_like(x.hi, 0.5))
+        one_minus_t2 = core.mul(one_minus_t, one_plus_t)
+        # 3*kappa*x**2: keep 3 and kappa as separate exact f64 factors rather
+        # than folding 3*kappa (that product rounds and costs ~2**-54).
+        three_kappa_x2 = core.mul_d(
+            core.mul_d(x2, torch.full_like(x.hi, _GELU_KAPPA)),
+            torch.full_like(x.hi, 3.0),
+        )
+        inner_d = core.mul_d(
+            core.add_d(three_kappa_x2, one), torch.full_like(x.hi, _GELU_BETA)
+        )
+        right_d = core.mul(
+            core.mul_d(x, torch.full_like(x.hi, 0.5)),
+            core.mul(one_minus_t2, inner_d),
+        )
+        deriv = core.add(left_d, right_d)
+    else:
+        cdf = core.mul_d(
+            core.add_d(mathfn.erf(core.mul_d(x, torch.full_like(x.hi, _M_SQRT1_2))), one),
+            torch.full_like(x.hi, 0.5),
+        )
+        pdf = mathfn.exp(core.mul_d(core.mul(x, x), torch.full_like(x.hi, -0.5)))
+        pdf = core.mul_d(pdf, torch.full_like(x.hi, _M_2_SQRTPI))
+        pdf = core.mul_d(pdf, torch.full_like(x.hi, _M_SQRT1_2))
+        pdf = core.mul_d(pdf, torch.full_like(x.hi, 0.5))
+        deriv = core.add(cdf, core.mul(x, pdf))
+    return _wrap(core.mul(grad, deriv))
+
+
+def _silu_backward_h(func, args, kwargs):
+    grad, s = _grad_self(args)
+    sig = _sigmoid_dd(s)
+    one = torch.ones_like(s.hi)
+    one_minus = core.add_d(core.neg(sig), one)
+    deriv = core.mul(sig, core.add_d(core.mul(s, one_minus), one))
+    return _wrap(core.mul(grad, deriv))
+
+
+def _mish_backward_h(func, args, kwargs):
+    grad, s = _grad_self(args)
+    sp = _softplus_dd(s, 1.0, 80.0)
+    ts = mathfn.tanh(sp)
+    sig = _sigmoid_dd(s)
+    one = torch.ones_like(s.hi)
+    one_minus_ts2 = core.add_d(core.neg(core.mul(ts, ts)), one)
+    deriv = core.add(ts, core.mul(core.mul(s, sig), one_minus_ts2))
+    return _wrap(core.mul(grad, deriv))
+
+
+def _softplus_backward_h(func, args, kwargs):
+    grad, s = _grad_self(args)
+    beta, threshold = float(args[2]), float(args[3])
+    sb = core.mul_d(s, torch.full_like(s.hi, beta)) if beta != 1 else s
+    return _wrap(
+        core._where_dd(sb.hi > threshold, grad, core.mul(grad, _sigmoid_dd(sb)))
+    )
+
+
+def _hardtanh_backward_h(func, args, kwargs):
+    grad, s = _grad_self(args)
+    mask = (s.hi > float(args[2])) & (s.hi < float(args[3]))
+    return _wrap(core._where_dd(mask, grad, _zeros_like_dd(grad)))
+
+
+def _shrink_backward_h(func, args, kwargs):
+    grad, s = _grad_self(args)
+    lam = float(args[2])
+    mask = (s.hi > lam) | (s.hi < -lam)
+    return _wrap(core._where_dd(mask, grad, _zeros_like_dd(grad)))
+
+
+def _hardsigmoid_backward_h(func, args, kwargs):
+    grad, s = _grad_self(args)
+    mask = (s.hi > -3.0) & (s.hi < 3.0)
+    six = DD(torch.full_like(grad.hi, 6.0), torch.zeros_like(grad.lo))
+    return _wrap(core._where_dd(mask, core.div(grad, six), _zeros_like_dd(grad)))
+
+
+def _hardswish_backward_h(func, args, kwargs):
+    grad, s = _grad_self(args)
+    six = DD(torch.full_like(s.hi, 6.0), torch.zeros_like(s.lo))
+    mid = core.div(
+        core.mul(grad, core.add_d(core.mul_d(s, torch.full_like(s.hi, 2.0)), 3.0 * torch.ones_like(s.hi))),
+        six,
+    )
+    r = core._where_dd(s.hi >= 3.0, grad, mid)
+    return _wrap(core._where_dd(s.hi <= -3.0, _zeros_like_dd(grad), r))
+
+
+def _sigmoid_backward_h(func, args, kwargs):
+    grad, out = _grad_self(args)
+    one = torch.ones_like(out.hi)
+    return _wrap(core.mul(grad, core.mul(out, core.add_d(core.neg(out), one))))
+
+
+def _log_sigmoid_backward_h(func, args, kwargs):
+    like = _find_dd([args[0], args[1]])
+    grad = _promote(args[0], like)
+    s = _promote(args[1], like)
+    return _wrap(core.mul(grad, _sigmoid_dd(core.neg(s))))
+
+
+def _glu_backward_h(func, args, kwargs):
+    like = _find_dd([args[0], args[1]])
+    grad = _promote(args[0], like)
+    s = _promote(args[1], like)
+    dim = int(args[2])
+    half = s.hi.shape[dim] // 2
+    a = DD(s.hi.narrow(dim, 0, half).contiguous(), s.lo.narrow(dim, 0, half).contiguous())
+    b = DD(
+        s.hi.narrow(dim, half, half).contiguous(),
+        s.lo.narrow(dim, half, half).contiguous(),
+    )
+    sig = _sigmoid_dd(b)
+    one = torch.ones_like(b.hi)
+    grad_a = core.mul(grad, sig)
+    grad_b = core.mul(
+        core.mul(grad, a), core.mul(sig, core.add_d(core.neg(sig), one))
+    )
+    return _wrap(
+        DD(
+            torch.cat([grad_a.hi, grad_b.hi], dim),
+            torch.cat([grad_a.lo, grad_b.lo], dim),
+        )
+    )
+
+
+def _prelu_kernel_backward_h(func, args, kwargs):
+    like = _find_dd(args[:3])
+    grad = _promote(args[0], like)
+    s = _promote(args[1], like)
+    w = _promote(args[2], like)
+    mask = s.hi >= 0.0
+    grad_self = core._where_dd(mask, grad, core.mul(grad, w))
+    grad_weight = core._where_dd(mask, _zeros_like_dd(s), core.mul(grad, s))
+    return _wrap(grad_self), _wrap(grad_weight)
+
+
+def _softmax_backward_data_h(func, args, kwargs):
+    like = _find_dd(args[:2])
+    grad = _promote(args[0], like)
+    out = _promote(args[1], like)
+    dim = int(args[2])
+    dot = core.sum(core.mul(grad, out), dim=dim, keepdim=True)
+    return _wrap(core.mul(core.sub(grad, dot), out))
+
+
+def _log_softmax_backward_data_h(func, args, kwargs):
+    like = _find_dd(args[:2])
+    grad = _promote(args[0], like)
+    out = _promote(args[1], like)
+    dim = int(args[2])
+    gsum = core.sum(grad, dim=dim, keepdim=True)
+    return _wrap(core.sub(grad, core.mul(mathfn.exp(out), gsum)))
+
+
+_HANDLERS[aten.threshold_backward] = _threshold_backward_h
+_HANDLERS[aten.leaky_relu_backward] = _leaky_relu_backward_h
+_HANDLERS[aten.elu_backward] = _elu_backward_h
+_HANDLERS[aten.gelu_backward] = _gelu_backward_h
+_HANDLERS[aten.silu_backward] = _silu_backward_h
+_HANDLERS[aten.mish_backward] = _mish_backward_h
+_HANDLERS[aten.softplus_backward] = _softplus_backward_h
+_HANDLERS[aten.hardtanh_backward] = _hardtanh_backward_h
+_HANDLERS[aten.hardshrink_backward] = _shrink_backward_h
+_HANDLERS[aten.softshrink_backward] = _shrink_backward_h
+_HANDLERS[aten.hardsigmoid_backward] = _hardsigmoid_backward_h
+_HANDLERS[aten.hardswish_backward] = _hardswish_backward_h
+_HANDLERS[aten.sigmoid_backward] = _sigmoid_backward_h
+_HANDLERS[aten.log_sigmoid_backward] = _log_sigmoid_backward_h
+_HANDLERS[aten.glu_backward] = _glu_backward_h
+_HANDLERS[aten._prelu_kernel_backward] = _prelu_kernel_backward_h
+_HANDLERS[aten._softmax_backward_data] = _softmax_backward_data_h
+_HANDLERS[aten._log_softmax_backward_data] = _log_softmax_backward_data_h
+
+
+# ---------------------------------------------------------------- loss backward
+
+
+def _loss_norm(gi: DD, reduction: int, numel: int) -> DD:
+    """Apply the mean-reduction 1/numel factor (DD-accurate) if requested."""
+    if reduction == 1:  # mean
+        return core.div(gi, DD(torch.full_like(gi.hi, float(numel)), torch.zeros_like(gi.lo)))
+    return gi
+
+
+def _masked_fill_h(func, args, kwargs):
+    x = _promote(args[0], _find_dd(args[:1]))
+    mask = args[1]
+    val = float(args[2])
+    return _wrap(
+        DD(
+            torch.where(mask, torch.full_like(x.hi, val), x.hi),
+            torch.where(mask, torch.zeros_like(x.lo), x.lo),
+        )
+    )
+
+
+def _masked_fill__h(func, args, kwargs):
+    target = args[0]
+    mask = args[1]
+    val = float(args[2])
+    target._hi = torch.where(mask, torch.full_like(target._hi, val), target._hi)
+    target._lo = torch.where(mask, torch.zeros_like(target._lo), target._lo)
+    return target
+
+
+def _mse_loss_backward_h(func, args, kwargs):
+    like = _find_dd(args[:3])
+    grad, s, t = (_promote(a, like) for a in args[:3])
+    reduction = int(args[3])
+    gi = core.mul_d(core.mul(grad, core.sub(s, t)), torch.full_like(s.hi, 2.0))
+    return _wrap(_loss_norm(gi, reduction, s.hi.numel()))
+
+
+def _smooth_l1_loss_backward_h(func, args, kwargs):
+    like = _find_dd(args[:3])
+    grad, s, t = (_promote(a, like) for a in args[:3])
+    reduction, beta = int(args[3]), float(args[4])
+    d = core.sub(s, t)
+    ad = core.abs(d)
+    dob = core.div(d, DD(torch.full_like(d.hi, beta), torch.zeros_like(d.lo)))
+    sgn = DD(torch.sign(d.hi), torch.zeros_like(d.lo))
+    inner = core._where_dd(ad.hi < beta, dob, sgn)
+    return _wrap(_loss_norm(core.mul(grad, inner), reduction, s.hi.numel()))
+
+
+def _huber_loss_backward_h(func, args, kwargs):
+    like = _find_dd(args[:3])
+    grad, s, t = (_promote(a, like) for a in args[:3])
+    reduction, delta = int(args[3]), float(args[4])
+    d = core.sub(s, t)
+    ad = core.abs(d)
+    sgn = core.mul_d(DD(torch.sign(d.hi), torch.zeros_like(d.lo)), torch.full_like(d.hi, delta))
+    inner = core._where_dd(ad.hi <= delta, d, sgn)
+    return _wrap(_loss_norm(core.mul(grad, inner), reduction, s.hi.numel()))
+
+
+def _bce_loss_backward_h(func, args, kwargs):
+    like = _find_dd([args[0], args[1], args[2]])
+    grad, s, t = (_promote(a, like) for a in args[:3])
+    weight = args[3] if len(args) > 3 else None
+    reduction = int(args[4]) if len(args) > 4 else 1
+    one = torch.ones_like(s.hi)
+    denom = core.mul(s, core.add_d(core.neg(s), one))  # self * (1 - self)
+    # ATen clamps the denominator to EPS = 1e-12 to bound the gradient.
+    denom = DD(
+        torch.clamp(denom.hi, min=1e-12),
+        torch.where(denom.hi < 1e-12, torch.zeros_like(denom.lo), denom.lo),
+    )
+    gi = core.mul(grad, core.div(core.sub(s, t), denom))
+    if weight is not None:
+        gi = core.mul(gi, _promote(weight, like))
+    return _wrap(_loss_norm(gi, reduction, s.hi.numel()))
+
+
+def _soft_margin_loss_backward_h(func, args, kwargs):
+    like = _find_dd(args[:3])
+    grad, s, t = (_promote(a, like) for a in args[:3])
+    reduction = int(args[3])
+    # d/dx log(1 + exp(-t x)) = -t * sigmoid(-t x)
+    inner = core.mul(core.neg(t), _sigmoid_dd(core.neg(core.mul(s, t))))
+    return _wrap(_loss_norm(core.mul(grad, inner), reduction, s.hi.numel()))
+
+
+def _nll_loss_backward_h(func, args, kwargs):
+    like = _find_dd([args[0], args[1]])
+    grad = _promote(args[0], like)
+    s = _promote(args[1], like)
+    target, weight = args[2], args[3]
+    reduction, ignore = int(args[4]), int(args[5])
+    total_weight = args[6]
+    n, c = s.hi.shape
+    tgt = target.clamp(min=0)
+    valid = target != ignore
+    # per-row weight w[target]
+    if weight is not None:
+        w = _promote(weight, like)
+        wrow = DD(w.hi[tgt], w.lo[tgt])
+    else:
+        wrow = DD(torch.ones(n, dtype=torch.float64, device=s.hi.device), torch.zeros(n, dtype=torch.float64, device=s.hi.device))
+    # broadcast grad to (n,); grad is (n,) for none, scalar for sum/mean
+    neg_grad = core.neg(grad)
+    if neg_grad.hi.dim() == 0:
+        neg_grad = DD(neg_grad.hi.expand(n).clone(), neg_grad.lo.expand(n).clone())
+    row = core.mul(neg_grad, wrow)
+    if reduction == 1:  # mean divides by the total weight
+        row = core.div(row, _promote(total_weight, like))
+    zero_row = DD(torch.zeros_like(row.hi), torch.zeros_like(row.lo))
+    row = core._where_dd(valid, row, zero_row)
+    gi_hi = torch.zeros_like(s.hi)
+    gi_lo = torch.zeros_like(s.lo)
+    idx = torch.arange(n, device=s.hi.device)
+    gi_hi[idx, tgt] = row.hi
+    gi_lo[idx, tgt] = row.lo
+    return _wrap(DD(gi_hi, gi_lo))
+
+
+_HANDLERS[aten.masked_fill] = _masked_fill_h
+_HANDLERS[aten.masked_fill_] = _masked_fill__h
+_HANDLERS[aten.mse_loss_backward] = _mse_loss_backward_h
+_HANDLERS[aten.smooth_l1_loss_backward] = _smooth_l1_loss_backward_h
+_HANDLERS[aten.huber_loss_backward] = _huber_loss_backward_h
+_HANDLERS[aten.binary_cross_entropy_backward] = _bce_loss_backward_h
+_HANDLERS[aten.soft_margin_loss_backward] = _soft_margin_loss_backward_h
+_HANDLERS[aten.nll_loss_backward] = _nll_loss_backward_h
+_HANDLERS[aten.nll_loss2d_backward] = _nll_loss_backward_h
+
+
+# ---------------------------------------------------------------- norm backward
+#
+# All three normalization backward passes share the same input-gradient core:
+# for x_hat = (x - mean) * rstd and g = grad_out * weight, reducing over the
+# normalized elements (count K),
+#     grad_input = rstd * (g - mean_K(g) - x_hat * mean_K(g * x_hat)).
+# grad_weight / grad_bias sum grad_out*x_hat / grad_out over the non-normalized
+# axes. Only the reshape that groups "normalized" vs "reduced-over" axes differs.
+
+
+def _mean_over(x: DD, dim: int, count: int) -> DD:
+    s = core.sum(x, dim=dim, keepdim=True)
+    return core.div(s, DD(torch.full_like(s.hi, float(count)), torch.zeros_like(s.lo)))
+
+
+def _native_layer_norm_backward_h(func, args, kwargs):
+    like = _find_dd([args[0], args[1]])
+    grad_out = _promote(args[0], like)
+    inp = _promote(args[1], like)
+    normalized_shape = args[2]
+    mean = _promote(args[3], like)
+    rstd = _promote(args[4], like)
+    weight = args[5]
+    output_mask = args[7]
+    K = 1
+    for d in normalized_shape:
+        K *= int(d)
+    M = inp.hi.numel() // K
+    shape = inp.hi.shape
+    inp2 = DD(inp.hi.reshape(M, K), inp.lo.reshape(M, K))
+    go2 = DD(grad_out.hi.reshape(M, K), grad_out.lo.reshape(M, K))
+    mean2 = DD(mean.hi.reshape(M, 1), mean.lo.reshape(M, 1))
+    rstd2 = DD(rstd.hi.reshape(M, 1), rstd.lo.reshape(M, 1))
+    xhat = core.mul(core.sub(inp2, mean2), rstd2)
+    if weight is not None:
+        w = _promote(weight, like)
+        g = core.mul(go2, DD(w.hi.reshape(1, K), w.lo.reshape(1, K)))
+    else:
+        g = go2
+    a = _mean_over(g, 1, K)
+    b = _mean_over(core.mul(g, xhat), 1, K)
+    out = [None, None, None]
+    if output_mask[0]:
+        gi = core.mul(rstd2, core.sub(core.sub(g, a), core.mul(xhat, b)))
+        out[0] = _wrap(DD(gi.hi.reshape(shape), gi.lo.reshape(shape)))
+    if output_mask[1] and weight is not None:
+        gw = core.sum(core.mul(go2, xhat), dim=0)
+        out[1] = _wrap(DD(gw.hi.reshape(normalized_shape), gw.lo.reshape(normalized_shape)))
+    if output_mask[2]:
+        gb = core.sum(go2, dim=0)
+        out[2] = _wrap(DD(gb.hi.reshape(normalized_shape), gb.lo.reshape(normalized_shape)))
+    return tuple(out)
+
+
+def _sum_n_hxw(x: DD) -> DD:
+    # x is (N, C, HxW): sum over the batch and spatial axes -> (C,)
+    return core.sum(core.sum(x, dim=0), dim=1)
+
+
+def _native_group_norm_backward_h(func, args, kwargs):
+    like = _find_dd([args[0], args[1]])
+    grad_out = _promote(args[0], like)
+    inp = _promote(args[1], like)
+    mean = _promote(args[2], like)
+    rstd = _promote(args[3], like)
+    weight = args[4]
+    N, C, HxW, group = int(args[5]), int(args[6]), int(args[7]), int(args[8])
+    output_mask = args[9]
+    cg = C // group
+    inner = cg * HxW
+    shape = inp.hi.shape
+    inp4 = DD(inp.hi.reshape(N, group, cg, HxW), inp.lo.reshape(N, group, cg, HxW))
+    go4 = DD(grad_out.hi.reshape(N, group, cg, HxW), grad_out.lo.reshape(N, group, cg, HxW))
+    mean4 = DD(mean.hi.reshape(N, group, 1, 1), mean.lo.reshape(N, group, 1, 1))
+    rstd4 = DD(rstd.hi.reshape(N, group, 1, 1), rstd.lo.reshape(N, group, 1, 1))
+    xhat = core.mul(core.sub(inp4, mean4), rstd4)
+    if weight is not None:
+        w = _promote(weight, like)
+        g = core.mul(go4, DD(w.hi.reshape(1, group, cg, 1), w.lo.reshape(1, group, cg, 1)))
+    else:
+        g = go4
+
+    def mean_inner(x):
+        flat = DD(x.hi.reshape(N, group, inner), x.lo.reshape(N, group, inner))
+        m = _mean_over(flat, 2, inner)
+        return DD(m.hi.reshape(N, group, 1, 1), m.lo.reshape(N, group, 1, 1))
+
+    a = mean_inner(g)
+    b = mean_inner(core.mul(g, xhat))
+    out = [None, None, None]
+    if output_mask[0]:
+        gi = core.mul(rstd4, core.sub(core.sub(g, a), core.mul(xhat, b)))
+        out[0] = _wrap(DD(gi.hi.reshape(shape), gi.lo.reshape(shape)))
+    go3 = DD(grad_out.hi.reshape(N, C, HxW), grad_out.lo.reshape(N, C, HxW))
+    if output_mask[1] and weight is not None:
+        xhat3 = DD(xhat.hi.reshape(N, C, HxW), xhat.lo.reshape(N, C, HxW))
+        gw = _sum_n_hxw(core.mul(go3, xhat3))
+        out[1] = _wrap(gw)
+    if output_mask[2]:
+        out[2] = _wrap(_sum_n_hxw(go3))
+    return tuple(out)
+
+
+def _native_batch_norm_backward_h(func, args, kwargs):
+    like = _find_dd([args[0], args[1]])
+    grad_out = _promote(args[0], like)
+    inp = _promote(args[1], like)
+    weight = args[2]
+    running_mean, running_var = args[3], args[4]
+    save_mean, save_invstd = args[5], args[6]
+    train = bool(args[7])
+    eps = float(args[8])
+    output_mask = args[9]
+    N, C = inp.hi.shape[0], inp.hi.shape[1]
+    HxW = inp.hi.numel() // (N * C)
+    shape = inp.hi.shape
+    go3 = DD(grad_out.hi.reshape(N, C, HxW), grad_out.lo.reshape(N, C, HxW))
+    inp3 = DD(inp.hi.reshape(N, C, HxW), inp.lo.reshape(N, C, HxW))
+    if train:
+        mean = _promote(save_mean, like)
+        invstd = _promote(save_invstd, like)
+    else:
+        mean = _promote(running_mean, like)
+        rv = _promote(running_var, like)
+        invstd = mathfn.rsqrt(core.add_d(rv, torch.full_like(rv.hi, eps)))
+    mean3 = DD(mean.hi.reshape(1, C, 1), mean.lo.reshape(1, C, 1))
+    invstd3 = DD(invstd.hi.reshape(1, C, 1), invstd.lo.reshape(1, C, 1))
+    xhat = core.mul(core.sub(inp3, mean3), invstd3)
+    if weight is not None:
+        w = _promote(weight, like)
+        g = core.mul(go3, DD(w.hi.reshape(1, C, 1), w.lo.reshape(1, C, 1)))
+    else:
+        g = go3
+    out = [None, None, None]
+    if output_mask[0]:
+        if train:
+            M = N * HxW
+
+            def mean_over_batch_spatial(x):
+                s = _sum_n_hxw(x)  # (C,)
+                s = DD(s.hi.reshape(1, C, 1), s.lo.reshape(1, C, 1))
+                return core.div(s, DD(torch.full_like(s.hi, float(M)), torch.zeros_like(s.lo)))
+
+            a = mean_over_batch_spatial(g)
+            b = mean_over_batch_spatial(core.mul(g, xhat))
+            gi = core.mul(invstd3, core.sub(core.sub(g, a), core.mul(xhat, b)))
+        else:
+            gi = core.mul(g, invstd3)
+        out[0] = _wrap(DD(gi.hi.reshape(shape), gi.lo.reshape(shape)))
+    if output_mask[1] and weight is not None:
+        out[1] = _wrap(_sum_n_hxw(core.mul(go3, xhat)))
+    if output_mask[2]:
+        out[2] = _wrap(_sum_n_hxw(go3))
+    return tuple(out)
+
+
+def _cudnn_batch_norm_backward_h(func, args, kwargs):
+    # cudnn_batch_norm_backward(input, grad_out, weight, running_mean,
+    # running_var, save_mean, save_var, epsilon, reserveSpace); it is always
+    # the training path and save_var holds the saved invstd. Reorder to the
+    # native signature and reuse the shared core (reserveSpace is unused).
+    reordered = (
+        args[1], args[0], args[2], args[3], args[4], args[5], args[6],
+        True, float(args[7]), [True, True, True],
+    )
+    return _native_batch_norm_backward_h(func, reordered, kwargs)
+
+
+_HANDLERS[aten.native_layer_norm_backward] = _native_layer_norm_backward_h
+_HANDLERS[aten.native_group_norm_backward] = _native_group_norm_backward_h
+_HANDLERS[aten.native_batch_norm_backward] = _native_batch_norm_backward_h
+_HANDLERS[aten.cudnn_batch_norm_backward] = _cudnn_batch_norm_backward_h
+
+
+# --------------------------------------------------- scatter / index backward
+
+
+def _gather_h(func, args, kwargs):
+    x = _promote(args[0], _find_dd(args[:1]))
+    dim = int(args[1])
+    index = args[2]
+    return _wrap(DD(torch.gather(x.hi, dim, index), torch.gather(x.lo, dim, index)))
+
+
+def _scatter_pool_backward(grad: DD, self_dd: DD, indices) -> DDTensor:
+    # Max-pool family backward: route each output gradient to the argmax input
+    # cell recorded in `indices` (flat spatial index), accumulating collisions.
+    n, c = self_dd.hi.shape[:2]
+    plane = 1
+    for s in self_dd.hi.shape[2:]:
+        plane *= s
+    gi_hi = torch.zeros(n, c, plane, dtype=torch.float64, device=grad.hi.device)
+    gi_lo = torch.zeros_like(gi_hi)
+    idx = indices.reshape(n, c, -1)
+    gi_hi.scatter_add_(2, idx, grad.hi.reshape(n, c, -1))
+    gi_lo.scatter_add_(2, idx, grad.lo.reshape(n, c, -1))
+    return _wrap(DD(gi_hi.reshape(self_dd.hi.shape), gi_lo.reshape(self_dd.hi.shape)))
+
+
+def _max_pool_backward_h(func, args, kwargs):
+    like = _find_dd([args[0], args[1]])
+    return _scatter_pool_backward(
+        _promote(args[0], like), _promote(args[1], like), args[7]
+    )
+
+
+def _adaptive_max_pool_backward_h(func, args, kwargs):
+    like = _find_dd([args[0], args[1]])
+    return _scatter_pool_backward(
+        _promote(args[0], like), _promote(args[1], like), args[2]
+    )
+
+
+def _embedding_dense_backward_h(func, args, kwargs):
+    grad = _promote(args[0], _find_dd(args[:1]))
+    indices = args[1]
+    num_weights = int(args[2])
+    padding_idx = int(args[3])
+    d = grad.hi.shape[-1]
+    gw_hi = torch.zeros(num_weights, d, dtype=torch.float64, device=grad.hi.device)
+    gw_lo = torch.zeros_like(gw_hi)
+    idx = indices.reshape(-1)
+    gw_hi.index_add_(0, idx, grad.hi.reshape(-1, d))
+    gw_lo.index_add_(0, idx, grad.lo.reshape(-1, d))
+    if padding_idx >= 0:
+        gw_hi[padding_idx].zero_()
+        gw_lo[padding_idx].zero_()
+    return _wrap(DD(gw_hi, gw_lo))
+
+
+def _avg_pool_backward_nd(grad, self_dd, kernel, stride, padding, ceil_mode, include, divisor):
+    # Adjoint of average pooling: scatter grad_out/divisor back onto every
+    # kernel cell of each window (in DD), then crop the padding. Mirrors the
+    # forward divisor map exactly (count_include_pad / ceil overhang).
+    nd = len(kernel)
+    in_spatial = list(self_dd.hi.shape[2:])
+    out_sizes = [
+        _pool_out_size(in_spatial[i], kernel[i], stride[i], padding[i], ceil_mode)
+        for i in range(nd)
+    ]
+    extra = [
+        max(0, (out_sizes[i] - 1) * stride[i] + kernel[i] - (in_spatial[i] + 2 * padding[i]))
+        for i in range(nd)
+    ]
+    pads = [(padding[i], padding[i] + extra[i]) for i in range(nd)]
+    ones = [1] * nd
+    if divisor is not None:
+        den = torch.full_like(grad.hi, float(divisor))
+    elif include and all(e == 0 for e in extra):
+        cnt = 1
+        for k in kernel:
+            cnt *= k
+        den = torch.full_like(grad.hi, float(cnt))
+    else:
+        if include:
+            region = [in_spatial[i] + 2 * padding[i] for i in range(nd)]
+            ind = torch.ones(1, 1, *region, dtype=torch.float64, device=grad.hi.device)
+            ind = torch.ops.aten.constant_pad_nd(
+                ind, [q for e in reversed(extra) for q in (0, e)], 0.0
+            )
+        else:
+            ind = torch.ones(1, 1, *in_spatial, dtype=torch.float64, device=grad.hi.device)
+            ind = torch.ops.aten.constant_pad_nd(
+                ind, [q for pp in reversed(pads) for q in (pp[0], pp[1])], 0.0
+            )
+        cnt = None
+        for offsets in _itertools.product(*[range(k) for k in kernel]):
+            slc = (slice(None), slice(None)) + _kernel_slice(offsets, ones, stride, out_sizes)
+            cnt = ind[slc] if cnt is None else cnt + ind[slc]
+        den = cnt.expand_as(grad.hi)
+    contrib = core.div(grad, DD(den, torch.zeros_like(den)))
+    padded = [in_spatial[i] + pads[i][0] + pads[i][1] for i in range(nd)]
+    lead = list(self_dd.hi.shape[:2])
+    gxp_hi = torch.zeros(*lead, *padded, dtype=torch.float64, device=grad.hi.device)
+    gxp_lo = torch.zeros_like(gxp_hi)
+    for offsets in _itertools.product(*[range(k) for k in kernel]):
+        slc = (slice(None), slice(None)) + _kernel_slice(offsets, ones, stride, out_sizes)
+        s = core.add(DD(gxp_hi[slc], gxp_lo[slc]), contrib)
+        gxp_hi[slc] = s.hi
+        gxp_lo[slc] = s.lo
+    crop = (slice(None), slice(None)) + tuple(
+        slice(pads[i][0], pads[i][0] + in_spatial[i]) for i in range(nd)
+    )
+    return _wrap(DD(gxp_hi[crop].contiguous(), gxp_lo[crop].contiguous()))
+
+
+def _avg_pool_backward_h(func, args, kwargs):
+    like = _find_dd([args[0], args[1]])
+    grad, self_dd = _promote(args[0], like), _promote(args[1], like)
+    kernel = list(args[2])
+    stride = list(args[3]) if args[3] else kernel[:]
+    padding = list(args[4])
+    ceil_mode, include = bool(args[5]), bool(args[6])
+    divisor = args[7]
+    return _avg_pool_backward_nd(
+        grad, self_dd, kernel, stride, padding, ceil_mode, include, divisor
+    )
+
+
+def _adaptive_avg_pool_backward_h(func, args, kwargs):
+    like = _find_dd([args[0], args[1]])
+    grad, self_dd = _promote(args[0], like), _promote(args[1], like)
+    nd = grad.hi.dim() - 2
+    in_spatial = list(self_dd.hi.shape[2:])
+    out_size = list(grad.hi.shape[2:])
+    bounds = [_adaptive_bounds(in_spatial[i], out_size[i]) for i in range(nd)]
+    lead = list(self_dd.hi.shape[:2])
+    gi_hi = torch.zeros_like(self_dd.hi)
+    gi_lo = torch.zeros_like(self_dd.lo)
+    for cell in _itertools.product(*[range(o) for o in out_size]):
+        slc = (slice(None), slice(None)) + tuple(
+            slice(bounds[i][cell[i]][0], bounds[i][cell[i]][1]) for i in range(nd)
+        )
+        win = [bounds[i][cell[i]][1] - bounds[i][cell[i]][0] for i in range(nd)]
+        wsize = 1
+        for wv in win:
+            wsize *= wv
+        pos = (slice(None), slice(None)) + cell
+        contrib = core.div(
+            DD(grad.hi[pos], grad.lo[pos]),
+            DD(torch.full_like(grad.hi[pos], float(wsize)), torch.zeros_like(grad.lo[pos])),
+        )
+        c_hi = contrib.hi.reshape(*lead, *([1] * nd)).expand(*lead, *win).contiguous()
+        c_lo = contrib.lo.reshape(*lead, *([1] * nd)).expand(*lead, *win).contiguous()
+        s = core.add(DD(gi_hi[slc], gi_lo[slc]), DD(c_hi, c_lo))
+        gi_hi[slc] = s.hi
+        gi_lo[slc] = s.lo
+    return _wrap(DD(gi_hi, gi_lo))
+
+
+_HANDLERS[aten.gather] = _gather_h
+_HANDLERS[aten.max_pool2d_with_indices_backward] = _max_pool_backward_h
+_HANDLERS[aten.max_pool3d_with_indices_backward] = _max_pool_backward_h
+_HANDLERS[aten.adaptive_max_pool2d_backward] = _adaptive_max_pool_backward_h
+_HANDLERS[aten.adaptive_max_pool3d_backward] = _adaptive_max_pool_backward_h
+_HANDLERS[aten.embedding_dense_backward] = _embedding_dense_backward_h
+_HANDLERS[aten.avg_pool2d_backward] = _avg_pool_backward_h
+_HANDLERS[aten.avg_pool3d_backward] = _avg_pool_backward_h
+_HANDLERS[aten._adaptive_avg_pool2d_backward] = _adaptive_avg_pool_backward_h
+_HANDLERS[aten._adaptive_avg_pool3d_backward] = _adaptive_avg_pool_backward_h
+
+
+def _conv_grad_weight(grad_out, xd, kernel, stride, padding, dilation, groups, transposed):
+    # grad_weight[co, ci_g, k] = sum_{n, out} grad_out[n, co, out] * x_shifted.
+    # Mirrors the forward's per-kernel-position strided-slice x DD mm.
+    nd = len(kernel)
+    n = xd.hi.size(0)
+    in_spatial = list(xd.hi.shape[2:])
+    if not transposed:
+        cout = grad_out.hi.size(1)
+        cout_g = cout // groups
+        cin_g = xd.hi.size(1) // groups
+        out_sizes = list(grad_out.hi.shape[2:])
+        l_out = 1
+        for s in out_sizes:
+            l_out *= s
+        xp = _pad_dd(xd, padding)
+        go = DD(
+            grad_out.hi.transpose(0, 1).reshape(groups, cout_g, n * l_out),
+            grad_out.lo.transpose(0, 1).reshape(groups, cout_g, n * l_out),
+        )
+        gw_hi = torch.zeros(cout, cin_g, *kernel, dtype=torch.float64, device=xd.hi.device)
+        gw_lo = torch.zeros_like(gw_hi)
+        for offsets in _itertools.product(*[range(k) for k in kernel]):
+            slc = (slice(None), slice(None)) + _kernel_slice(offsets, dilation, stride, out_sizes)
+            xs_hi = xp.hi[slc].reshape(n, groups, cin_g, l_out)
+            xs_lo = xp.lo[slc].reshape(n, groups, cin_g, l_out)
+            for g in range(groups):
+                a = DD(go.hi[g], go.lo[g])  # (cout_g, n*l_out)
+                bmat = DD(
+                    xs_hi[:, g].transpose(0, 1).reshape(cin_g, n * l_out).transpose(0, 1).contiguous(),
+                    xs_lo[:, g].transpose(0, 1).reshape(cin_g, n * l_out).transpose(0, 1).contiguous(),
+                )  # (n*l_out, cin_g)
+                gwg = core.mm(a, bmat)  # (cout_g, cin_g)
+                idx = (slice(g * cout_g, (g + 1) * cout_g), slice(None)) + offsets
+                gw_hi[idx] = gwg.hi
+                gw_lo[idx] = gwg.lo
+        return DD(gw_hi, gw_lo)
+    # transposed forward conv: weight is (cin, cout_g, *k); grad_weight[ci, co_g, k]
+    # = sum_{n,in} x[n, ci, in] * grad_out[n, co, in*s - p + k*dil].
+    cin = xd.hi.size(1)
+    cin_g = cin // groups
+    cout = grad_out.hi.size(1)
+    cout_g = cout // groups
+    l_in = 1
+    for s in in_spatial:
+        l_in *= s
+    gp = _pad_dd(grad_out, padding)
+    xg = DD(
+        xd.hi.transpose(0, 1).reshape(groups, cin_g, n * l_in),
+        xd.lo.transpose(0, 1).reshape(groups, cin_g, n * l_in),
+    )
+    gw_hi = torch.zeros(cin, cout_g, *kernel, dtype=torch.float64, device=xd.hi.device)
+    gw_lo = torch.zeros_like(gw_hi)
+    for offsets in _itertools.product(*[range(k) for k in kernel]):
+        slc = (slice(None), slice(None)) + _kernel_slice(offsets, dilation, stride, in_spatial)
+        gs_hi = gp.hi[slc].reshape(n, groups, cout_g, l_in)
+        gs_lo = gp.lo[slc].reshape(n, groups, cout_g, l_in)
+        for g in range(groups):
+            a = DD(xg.hi[g], xg.lo[g])  # (cin_g, n*l_in)
+            bmat = DD(
+                gs_hi[:, g].transpose(0, 1).reshape(cout_g, n * l_in).transpose(0, 1).contiguous(),
+                gs_lo[:, g].transpose(0, 1).reshape(cout_g, n * l_in).transpose(0, 1).contiguous(),
+            )  # (n*l_in, cout_g)
+            gwg = core.mm(a, bmat)  # (cin_g, cout_g)
+            idx = (slice(g * cin_g, (g + 1) * cin_g), slice(None)) + offsets
+            gw_hi[idx] = gwg.hi
+            gw_lo[idx] = gwg.lo
+    return DD(gw_hi, gw_lo)
+
+
+def _convolution_backward_h(func, args, kwargs):
+    like = _find_dd([args[0], args[1], args[2]])
+    grad_out = _promote(args[0], like)
+    inp = _promote(args[1], like)
+    weight = _promote(args[2], like)
+    stride, padding, dilation = list(args[4]), list(args[5]), list(args[6])
+    transposed = bool(args[7])
+    output_padding = list(args[8])
+    groups = int(args[9])
+    output_mask = args[10]
+    nd = inp.hi.dim() - 2
+    in_spatial = list(inp.hi.shape[2:])
+    kernel = list(weight.hi.shape[2:])
+    out_spatial = list(grad_out.hi.shape[2:])
+    out = [None, None, None]
+    if output_mask[0]:
+        # grad_input is the adjoint conv: flip the transposed flag. Match the
+        # input spatial size exactly via output_padding on the non-transposed
+        # forward that produced grad_out.
+        if not transposed:
+            opad = [
+                in_spatial[i]
+                - ((out_spatial[i] - 1) * stride[i] - 2 * padding[i] + dilation[i] * (kernel[i] - 1) + 1)
+                for i in range(nd)
+            ]
+            gi = _convolution_h(
+                None,
+                (_wrap(grad_out), _wrap(weight), None, stride, padding, dilation, True, opad, groups),
+                {},
+            )
+        else:
+            gi = _convolution_h(
+                None,
+                (_wrap(grad_out), _wrap(weight), None, stride, padding, dilation, False, [0] * nd, groups),
+                {},
+            )
+        out[0] = gi
+    if output_mask[1]:
+        out[1] = _wrap(
+            _conv_grad_weight(grad_out, inp, kernel, stride, padding, dilation, groups, transposed)
+        )
+    if output_mask[2]:
+        gb = core.sum(
+            DD(
+                grad_out.hi.transpose(0, 1).reshape(grad_out.hi.size(1), -1),
+                grad_out.lo.transpose(0, 1).reshape(grad_out.hi.size(1), -1),
+            ),
+            dim=1,
+        )
+        out[2] = _wrap(gb)
+    return tuple(out)
+
+
+_HANDLERS[aten.convolution_backward] = _convolution_backward_h
+
+
 def _where_handler(func, args, kwargs):
     # where(cond, a, b): cond is a plain bool tensor; branches may be
     # DDTensors, plain tensors, or scalars.
@@ -1262,6 +2117,17 @@ def _fill__h(func, args, kwargs):
     return target
 
 
+def _copy__h(func, args, kwargs):
+    target, src = args[0], args[1]
+    if isinstance(src, DDTensor):
+        target._hi.copy_(src._hi)
+        target._lo.copy_(src._lo)
+    else:
+        target._hi.copy_(src)
+        target._lo.zero_()
+    return target
+
+
 def _sqrt__h(func, args, kwargs):
     target = args[0]
     r = core.sqrt(_dd(target))
@@ -1271,6 +2137,20 @@ def _sqrt__h(func, args, kwargs):
 
 
 def _new_empty_h(func, args, kwargs):
+    x = args[0]
+    size = args[1]
+    dtype = kwargs.get("dtype")
+    if dtype not in (None, torch.float64):
+        return torch.zeros(
+            size, dtype=dtype, device=kwargs.get("device", x._hi.device)
+        )
+    hi = torch.zeros(size, dtype=torch.float64, device=x._hi.device)
+    return DDTensor(hi, torch.zeros_like(hi))
+
+
+def _new_empty_strided_h(func, args, kwargs):
+    # Strides are irrelevant for a freshly-zeroed DD buffer; only the size
+    # and dtype matter (some backward formulas allocate scratch this way).
     x = args[0]
     size = args[1]
     dtype = kwargs.get("dtype")
@@ -1293,8 +2173,10 @@ _HANDLERS[aten.affine_grid_generator] = _affine_grid_h
 _HANDLERS[aten.rrelu_with_noise] = _rrelu_with_noise_h
 _HANDLERS[aten.exponential_] = _exponential__h
 _HANDLERS[aten.fill_] = _fill__h
+_HANDLERS[aten.copy_] = _copy__h
 _HANDLERS[aten.sqrt_] = _sqrt__h
 _HANDLERS[aten.new_empty] = _new_empty_h
+_HANDLERS[aten.new_empty_strided] = _new_empty_strided_h
 
 for _packet in (
     aten.channel_shuffle,
@@ -2152,6 +3034,137 @@ def _ctc_loss_h(func, args, kwargs):
     return _wrap(nll), log_alpha
 
 
+def _ctc_loss_backward_h(func, args, kwargs):
+    grad_out = args[0]  # (N,)
+    logp = args[1]
+    targets, input_lengths, target_lengths = args[2], args[3], args[4]
+    neg_log_likelihood = args[5]
+    blank = int(args[7])
+    zero_infinity = bool(args[8]) if len(args) > 8 else False
+    like = _find_dd([grad_out, logp])
+    go = _promote(grad_out, like)  # (N,)
+    ld = _promote(logp, like)  # (T, N, C)
+    t_steps, n, c = ld.hi.shape
+    device = ld.hi.device
+    tl_list = target_lengths.cpu().tolist()
+    if targets.dim() == 1:
+        l_max = max(tl_list) if tl_list else 0
+        packed = torch.zeros(n, l_max, dtype=targets.dtype, device=device)
+        pos = 0
+        for i, ll in enumerate(tl_list):
+            packed[i, :ll] = targets[pos : pos + ll]
+            pos += ll
+        targets = packed
+    l_max = targets.size(1)
+    s = 2 * l_max + 1
+    ext = torch.full((n, s), blank, dtype=torch.int64, device=device)
+    ext[:, 1::2] = targets
+    tlen = target_lengths.to(device)
+    ilen = input_lengths.to(device)
+    valid_s = torch.arange(s, device=device).unsqueeze(0) <= (2 * tlen).unsqueeze(1)
+    skip_ok = torch.zeros(n, s, dtype=torch.bool, device=device)
+    skip_ok[:, 2:] = (ext[:, 2:] != blank) & (ext[:, 2:] != ext[:, :-2])
+    ninf = torch.full((n, s), -torch.inf, dtype=torch.float64, device=device)
+    neg_inf_dd = DD(ninf, torch.zeros_like(ninf))
+
+    def emit(t):
+        return DD(torch.gather(ld.hi[t], 1, ext), torch.gather(ld.lo[t], 1, ext))
+
+    def shift_r(a, by):
+        hi = torch.cat([ninf[:, :by], a.hi[:, :-by]], 1)
+        lo = torch.cat([torch.zeros_like(ninf[:, :by]), a.lo[:, :-by]], 1)
+        return DD(hi, lo)
+
+    def shift_l(a, by):
+        hi = torch.cat([a.hi[:, by:], ninf[:, :by]], 1)
+        lo = torch.cat([a.lo[:, by:], torch.zeros_like(ninf[:, :by])], 1)
+        return DD(hi, lo)
+
+    def lse3(a, b, d):
+        m = core._where_dd(core.gt(a, b), a, b)
+        m = core._where_dd(core.gt(m, d), m, d)
+        finite = ~(torch.isinf(m.hi) & (m.hi < 0))
+        m_safe = DD(torch.where(finite, m.hi, torch.zeros_like(m.hi)), m.lo)
+        total = core.add(
+            core.add(
+                mathfn.exp(mathfn._shift_neg_inf_safe(a, m_safe)),
+                mathfn.exp(mathfn._shift_neg_inf_safe(b, m_safe)),
+            ),
+            mathfn.exp(mathfn._shift_neg_inf_safe(d, m_safe)),
+        )
+        r = core.add(m_safe, mathfn.log(total))
+        return core._where_dd(finite, r, DD(torch.full_like(m.hi, -torch.inf), torch.zeros_like(m.lo)))
+
+    ar = torch.arange(n, device=device)
+    # forward alpha, storing every step
+    alpha = neg_inf_dd
+    init_mask = torch.zeros(n, s, dtype=torch.bool, device=device)
+    init_mask[:, 0] = True
+    init_mask[:, 1] = tlen > 0
+    alpha = core._where_dd(init_mask, emit(0), neg_inf_dd)
+    alpha_all = [alpha]
+    for t in range(1, t_steps):
+        a1 = shift_r(alpha, 1)
+        a2 = core._where_dd(skip_ok, shift_r(alpha, 2), neg_inf_dd)
+        new = core._where_dd(valid_s, core.add(lse3(alpha, a1, a2), emit(t)), neg_inf_dd)
+        active = (t < ilen).unsqueeze(1).expand(n, s)
+        alpha = core._where_dd(active, new, alpha)
+        alpha_all.append(alpha)
+    # log P = -nll
+    log_p = core.neg(_promote(neg_log_likelihood, like))  # (N,)
+    log_p_row = DD(log_p.hi.unsqueeze(1), log_p.lo.unsqueeze(1))
+    # backward beta, storing every step
+    idx_last = 2 * tlen
+    idx_prev = torch.clamp(2 * tlen - 1, min=0)
+    beta_all = [None] * t_steps
+    beta = neg_inf_dd
+    for t in range(t_steps - 1, -1, -1):
+        is_last = (t == ilen - 1)  # (N,)
+        init_b = ninf.clone()
+        init_b[ar, idx_last] = 0.0
+        init_b[ar[tlen > 0], idx_prev[tlen > 0]] = 0.0
+        init_b = DD(init_b, torch.zeros_like(init_b))
+        if t < t_steps - 1:
+            be = core.add(beta, emit(t + 1))
+            b0 = be
+            b1 = shift_l(be, 1)
+            b2 = core._where_dd(shift_l(DD(skip_ok.to(torch.float64), torch.zeros_like(ninf)), 2).hi > 0.5, shift_l(be, 2), neg_inf_dd)
+            rec = core._where_dd(valid_s, lse3(b0, b1, b2), neg_inf_dd)
+        else:
+            rec = neg_inf_dd
+        beta_t = core._where_dd(is_last.unsqueeze(1).expand(n, s), init_b, rec)
+        # inactive steps (t >= ilen) contribute no gradient
+        inactive = (t >= ilen).unsqueeze(1).expand(n, s)
+        beta_t = core._where_dd(inactive, neg_inf_dd, beta_t)
+        beta = beta_t
+        beta_all[t] = beta_t
+    # ATen returns the gradient w.r.t. log_probs assuming they are log-softmax
+    # outputs, i.e. grad[t,k] = grad_out * (exp(log_prob[t,k]) - posterior_k),
+    # where posterior_k = sum_{s: ext[s]=k} gamma[t,s]. Both terms vanish for
+    # inactive time steps (t >= input_length).
+    grad_hi = torch.zeros(t_steps, n, c, dtype=torch.float64, device=device)
+    grad_lo = torch.zeros_like(grad_hi)
+    go_row = DD(go.hi.unsqueeze(1), go.lo.unsqueeze(1))  # (N,1)
+    for t in range(t_steps):
+        gamma = mathfn.exp(core.sub(core.add(alpha_all[t], beta_all[t]), log_p_row))
+        gamma = core._where_dd(valid_s, gamma, DD(torch.zeros_like(gamma.hi), torch.zeros_like(gamma.lo)))
+        post_hi = torch.zeros(n, c, dtype=torch.float64, device=device)
+        post_lo = torch.zeros_like(post_hi)
+        post_hi.scatter_add_(1, ext, gamma.hi)
+        post_lo.scatter_add_(1, ext, gamma.lo)
+        active = (t < ilen).to(torch.float64).unsqueeze(1)
+        exp_lp = core.mul_d(mathfn.exp(DD(ld.hi[t], ld.lo[t])), active)
+        grad_t = core.mul(go_row, core.sub(exp_lp, DD(post_hi, post_lo)))
+        grad_hi[t] = grad_t.hi
+        grad_lo[t] = grad_t.lo
+    if zero_infinity:
+        bad = torch.isinf(_promote(neg_log_likelihood, like).hi)
+        keep = (~bad).to(torch.float64).reshape(1, n, 1)
+        grad_hi = grad_hi * keep
+        grad_lo = grad_lo * keep
+    return _wrap(DD(grad_hi, grad_lo))
+
+
 # ------------------------------------------------------------- interpolate
 
 
@@ -2393,6 +3406,294 @@ def _cudnn_grid_sampler_h(func, args, kwargs):
     return _grid_sampler_math(xd, g, 0, 0, True)
 
 
+def _grid_sampler_2d_backward_h(func, args, kwargs):
+    grad_out, x, grid = args[0], args[1], args[2]
+    interp, padding, align_corners = int(args[3]), int(args[4]), bool(args[5])
+    output_mask = args[6]
+    like = _find_dd([grad_out, x])
+    xd = _promote(x, like)
+    go = _promote(grad_out, like)
+    g = grid._hi if isinstance(grid, DDTensor) else grid
+    n, c = xd.hi.shape[:2]
+    sizes = list(xd.hi.shape[2:])
+    nd = len(sizes)
+    out_sp = g.shape[1:-1]
+    coords = [g[..., nd - 1 - a].to(torch.float64) for a in range(nd)]
+    strides = [1] * nd
+    for a in range(nd - 2, -1, -1):
+        strides[a] = strides[a + 1] * sizes[a + 1]
+    in_numel = 1
+    for s in sizes:
+        in_numel *= s
+    q = 1
+    for s in out_sp:
+        q *= s
+    gi_hi = torch.zeros(n, c, in_numel, dtype=torch.float64, device=xd.hi.device)
+    gi_lo = torch.zeros_like(gi_hi)
+    one = torch.ones(n, *out_sp, dtype=torch.float64, device=xd.hi.device)
+    ggrid = None
+    if output_mask[1]:
+        ggrid = torch.zeros(n, *out_sp, nd, dtype=torch.float64, device=xd.hi.device)
+
+    def lin_of(idxs):
+        lin = torch.zeros_like(idxs[0])
+        for a in range(nd):
+            lin = lin + idxs[a].clamp(0, sizes[a] - 1) * strides[a]
+        return lin
+
+    def scatter(idxs, weight, valid):
+        lin = lin_of(idxs)
+        term = core.mul_d(go, torch.where(valid, weight, torch.zeros_like(weight)).unsqueeze(1))
+        idx = lin.reshape(n, 1, q).expand(n, c, q)
+        gi_hi.scatter_add_(2, idx, term.hi.reshape(n, c, q))
+        gi_lo.scatter_add_(2, idx, term.lo.reshape(n, c, q))
+        return lin
+
+    def pad_deriv(un, size):
+        # d(padding transform)/d(unnormalized coord): 1 for zeros; the in-range
+        # indicator for border; the reflection fold sign x in-range for reflect.
+        if padding == 0:
+            return torch.ones_like(un)
+        if padding == 1:
+            return ((un > 0) & (un < size - 1)).to(torch.float64)
+        tl, th = (0.0, 2.0 * (size - 1)) if align_corners else (-1.0, 2.0 * size - 1.0)
+        mn, span = tl / 2.0, (th - tl) / 2.0
+        if span == 0:
+            return torch.zeros_like(un)
+        flips = torch.floor((un - mn).abs() / span)
+        sgn = torch.sign(un - mn)
+        d_reflect = torch.where(torch.fmod(flips, 2.0) == 0, sgn, -sgn)
+        refl = _gs_reflect(un, tl, th)
+        return d_reflect * ((refl > 0) & (refl < size - 1)).to(torch.float64)
+
+    if interp == 0:  # bilinear / trilinear
+        cs = [_gs_compute(coords[a], sizes[a], padding, align_corners) for a in range(nd)]
+        un_axes = [_gs_unnormalize(coords[a], sizes[a], align_corners) for a in range(nd)]
+        dpad = [pad_deriv(un_axes[a], sizes[a]) for a in range(nd)]
+        f = [torch.floor(c_) for c_ in cs]
+        lam = [cs[a] - f[a] for a in range(nd)]
+        base = [f_.to(torch.int64) for f_ in f]
+        for corner in range(2 ** nd):
+            bits = [(corner >> a) & 1 for a in range(nd)]
+            weight = one.clone()
+            idxs = []
+            valid = torch.ones_like(one, dtype=torch.bool)
+            for a in range(nd):
+                weight = weight * (lam[a] if bits[a] else (1.0 - lam[a]))
+                ia = base[a] + bits[a]
+                idxs.append(ia)
+                valid &= (ia >= 0) & (ia < sizes[a])
+            lin = scatter(idxs, weight, valid)
+            if output_mask[1]:
+                gathered = _gs_gather(xd, lin, n, c, out_sp)
+                dot = core.sum(core.mul(go, gathered), dim=1)  # (n, *out_sp) DD
+                dotv = torch.where(valid, dot.hi + dot.lo, torch.zeros_like(dot.hi))
+                for a in range(nd):
+                    dw = one.clone()
+                    for b2 in range(nd):
+                        if b2 == a:
+                            dw = dw * (1.0 if bits[b2] else -1.0)
+                        else:
+                            dw = dw * (lam[b2] if bits[b2] else (1.0 - lam[b2]))
+                    dcoord = (sizes[a] - 1) / 2.0 if align_corners else sizes[a] / 2.0
+                    ggrid[..., nd - 1 - a] += dotv * dw * dpad[a] * dcoord
+    elif interp == 1:  # nearest: piecewise-constant, grid gradient is zero
+        cs = [_gs_compute(coords[a], sizes[a], padding, align_corners) for a in range(nd)]
+        idxs = [torch.round(c_).to(torch.int64) for c_ in cs]
+        valid = torch.ones_like(one, dtype=torch.bool)
+        for a in range(nd):
+            valid &= (idxs[a] >= 0) & (idxs[a] < sizes[a])
+        scatter(idxs, one, valid)
+    else:  # bicubic (2-D)
+        def cubic_weights(t):
+            A = -0.75
+            w0 = ((A * (t + 1.0) - 5.0 * A) * (t + 1.0) + 8.0 * A) * (t + 1.0) - 4.0 * A
+            w1 = ((A + 2.0) * t - (A + 3.0)) * t * t + 1.0
+            u = 1.0 - t
+            w2 = ((A + 2.0) * u - (A + 3.0)) * u * u + 1.0
+            w3 = ((A * (2.0 - t) - 5.0 * A) * (2.0 - t) + 8.0 * A) * (2.0 - t) - 4.0 * A
+            return [w0, w1, w2, w3]
+
+        un = [_gs_unnormalize(coords[a], sizes[a], align_corners) for a in range(2)]
+        f = [torch.floor(u_) for u_ in un]
+        wts = [cubic_weights(un[a] - f[a]) for a in range(2)]
+        for i in range(4):
+            for j in range(4):
+                tap = [f[0] - 1.0 + i, f[1] - 1.0 + j]
+                idxs = []
+                valid = torch.ones_like(one, dtype=torch.bool)
+                for a in range(2):
+                    t_ = tap[a]
+                    if padding == 1:
+                        t_ = t_.clamp(0.0, float(sizes[a] - 1))
+                    elif padding == 2:
+                        if align_corners:
+                            t_ = _gs_reflect(t_, 0.0, 2.0 * (sizes[a] - 1))
+                        else:
+                            t_ = _gs_reflect(t_, -1.0, 2.0 * sizes[a] - 1.0)
+                        t_ = t_.clamp(0.0, float(sizes[a] - 1))
+                    idxs.append(t_.trunc().to(torch.int64))
+                    valid &= (t_ >= 0) & (t_ <= sizes[a] - 1)
+                scatter(idxs, wts[0][i] * wts[1][j], valid)
+    out = [None, None]
+    if output_mask[0]:
+        out[0] = _wrap(DD(gi_hi.reshape(n, c, *sizes), gi_lo.reshape(n, c, *sizes)))
+    if output_mask[1]:
+        # The grid is a plain coordinate tensor, so its gradient is plain
+        # float64 (the DD tap products are collapsed above).
+        out[1] = ggrid if not isinstance(grid, DDTensor) else _wrap(DD(ggrid, torch.zeros_like(ggrid)))
+    return tuple(out)
+
+
+def _upsample_nearest_backward_for(fwd_op):
+    def handler(func, args, kwargs):
+        grad = _promote(args[0], _find_dd(args[:1]))
+        out_size = list(args[1])
+        input_size = list(args[2])
+        scales = list(args[3:])
+        n, c = input_size[0], input_size[1]
+        in_spatial = input_size[2:]
+        in_numel = 1
+        for s in in_spatial:
+            in_numel *= s
+        flat = torch.arange(in_numel, dtype=torch.float64, device=grad.hi.device).reshape(
+            1, 1, *in_spatial
+        )
+        src = fwd_op(flat, out_size, *scales).reshape(-1).to(torch.int64)
+        out_numel = src.numel()
+        gi_hi = torch.zeros(n, c, in_numel, dtype=torch.float64, device=grad.hi.device)
+        gi_lo = torch.zeros_like(gi_hi)
+        idx = src.reshape(1, 1, out_numel).expand(n, c, out_numel)
+        gi_hi.scatter_add_(2, idx, grad.hi.reshape(n, c, out_numel))
+        gi_lo.scatter_add_(2, idx, grad.lo.reshape(n, c, out_numel))
+        return _wrap(DD(gi_hi.reshape(n, c, *in_spatial), gi_lo.reshape(n, c, *in_spatial)))
+
+    return handler
+
+
+def _upsample_weighted_backward_for(fwd_op):
+    def handler(func, args, kwargs):
+        grad = _promote(args[0], _find_dd(args[:1]))
+        out_size = list(args[1])
+        input_size = list(args[2])
+        align_corners = args[3]
+        d = len(out_size)
+        scales = list(args[4:]) + [None] * (d - len(args[4:]))
+        in_spatial = list(input_size[2:])
+        r = grad  # (N, C, *out_spatial) -> reduced to (N, C, *in_spatial)
+        for a in range(d):
+            in_a, out_a = in_spatial[a], out_size[a]
+            eye = torch.eye(in_a, dtype=torch.float64, device=grad.hi.device)
+            shape = [in_a, 1] + [1] * d
+            shape[2 + a] = in_a
+            probe = eye.reshape(shape).expand(in_a, 1, *in_spatial).contiguous()
+            p_out = list(in_spatial)
+            p_out[a] = out_a
+            p_scales = [scales[j] if j == a else None for j in range(d)]
+            w = fwd_op(probe, p_out, align_corners, *p_scales)
+            sel = [slice(None), 0] + [0] * d
+            sel[2 + a] = slice(None)
+            wm = w[tuple(sel)].contiguous()  # (in_a, out_a); backward applies W^T
+            perm = list(range(r.hi.dim()))
+            perm.append(perm.pop(2 + a))
+            hi_p = r.hi.permute(perm)
+            lo_p = r.lo.permute(perm)
+            lead = hi_p.shape[:-1]
+            m = 1
+            for s in lead:
+                m *= s
+            prod = core.mm(
+                DD(hi_p.reshape(m, out_a), lo_p.reshape(m, out_a)),
+                DD(wm.transpose(0, 1).contiguous(), torch.zeros(out_a, in_a, dtype=torch.float64, device=grad.hi.device)),
+            )
+            inv = [0] * len(perm)
+            for i, p in enumerate(perm):
+                inv[p] = i
+            r = DD(
+                prod.hi.reshape(*lead, in_a).permute(inv),
+                prod.lo.reshape(*lead, in_a).permute(inv),
+            )
+        return _wrap(DD(r.hi.contiguous(), r.lo.contiguous()))
+
+    return handler
+
+
+_HANDLERS[aten.upsample_nearest1d_backward] = _upsample_nearest_backward_for(torch.ops.aten.upsample_nearest1d)
+_HANDLERS[aten.upsample_nearest2d_backward] = _upsample_nearest_backward_for(torch.ops.aten.upsample_nearest2d)
+_HANDLERS[aten.upsample_nearest3d_backward] = _upsample_nearest_backward_for(torch.ops.aten.upsample_nearest3d)
+_HANDLERS[aten._upsample_nearest_exact1d_backward] = _upsample_nearest_backward_for(torch.ops.aten._upsample_nearest_exact1d)
+_HANDLERS[aten._upsample_nearest_exact2d_backward] = _upsample_nearest_backward_for(torch.ops.aten._upsample_nearest_exact2d)
+_HANDLERS[aten._upsample_nearest_exact3d_backward] = _upsample_nearest_backward_for(torch.ops.aten._upsample_nearest_exact3d)
+_HANDLERS[aten.upsample_linear1d_backward] = _upsample_weighted_backward_for(torch.ops.aten.upsample_linear1d)
+_HANDLERS[aten.upsample_bilinear2d_backward] = _upsample_weighted_backward_for(torch.ops.aten.upsample_bilinear2d)
+_HANDLERS[aten.upsample_trilinear3d_backward] = _upsample_weighted_backward_for(torch.ops.aten.upsample_trilinear3d)
+_HANDLERS[aten.upsample_bicubic2d_backward] = _upsample_weighted_backward_for(torch.ops.aten.upsample_bicubic2d)
+_HANDLERS[aten._upsample_bilinear2d_aa_backward] = _upsample_weighted_backward_for(torch.ops.aten._upsample_bilinear2d_aa)
+_HANDLERS[aten._upsample_bicubic2d_aa_backward] = _upsample_weighted_backward_for(torch.ops.aten._upsample_bicubic2d_aa)
+
+for _packet in (
+    aten.reflection_pad1d_backward,
+    aten.reflection_pad2d_backward,
+    aten.reflection_pad3d_backward,
+    aten.replication_pad1d_backward,
+    aten.replication_pad2d_backward,
+    aten.replication_pad3d_backward,
+):
+    _HANDLERS[_packet] = _passthrough
+
+
+def _embedding_bag_backward_h(func, args, kwargs):
+    like = _find_dd(args[:1])
+    grad = _promote(args[0], like)  # (n_bags, dim)
+    indices = args[1]
+    offset2bag = args[3]
+    bag_size = args[4]
+    maximum_indices = args[5]
+    num_weights = int(args[6])
+    mode = int(args[8])
+    per_sample_weights = args[10]
+    padding_idx = int(args[11]) if len(args) > 11 and args[11] is not None else -1
+    dim = grad.hi.shape[-1]
+    device = grad.hi.device
+    gw_hi = torch.zeros(num_weights, dim, dtype=torch.float64, device=device)
+    gw_lo = torch.zeros_like(gw_hi)
+    if mode == 2:  # max: only the argmax input row per feature gets the gradient
+        nb = grad.hi.shape[0]
+        keep = (bag_size != 0).reshape(nb, 1).expand(nb, dim)
+        rows = maximum_indices.reshape(-1)
+        cols = torch.arange(dim, device=device).repeat(nb)
+        gh = torch.where(keep, grad.hi, torch.zeros_like(grad.hi)).reshape(-1)
+        gl = torch.where(keep, grad.lo, torch.zeros_like(grad.lo)).reshape(-1)
+        gw_hi.index_put_((rows, cols), gh, accumulate=True)
+        gw_lo.index_put_((rows, cols), gl, accumulate=True)
+    else:
+        g_idx = DD(grad.hi[offset2bag], grad.lo[offset2bag])  # (n_idx, dim)
+        if mode == 1:  # mean divides each bag by its size
+            bs = bag_size[offset2bag].to(torch.float64).clamp(min=1).reshape(-1, 1)
+            g_idx = core.div(
+                g_idx,
+                DD(bs.expand(-1, dim).contiguous(), torch.zeros(g_idx.hi.shape, dtype=torch.float64, device=device)),
+            )
+        if per_sample_weights is not None:
+            psw = _promote(per_sample_weights, like)
+            g_idx = core.mul(
+                g_idx,
+                DD(
+                    psw.hi.reshape(-1, 1).expand(-1, dim).contiguous(),
+                    psw.lo.reshape(-1, 1).expand(-1, dim).contiguous(),
+                ),
+            )
+        gw_hi.index_add_(0, indices, g_idx.hi)
+        gw_lo.index_add_(0, indices, g_idx.lo)
+    if padding_idx >= 0:
+        gw_hi[padding_idx].zero_()
+        gw_lo[padding_idx].zero_()
+    return _wrap(DD(gw_hi, gw_lo))
+
+
+_HANDLERS[aten._embedding_bag_backward] = _embedding_bag_backward_h
+_HANDLERS[aten._embedding_bag_dense_backward] = _embedding_bag_backward_h
+
 _HANDLERS[aten.upsample_nearest1d] = _upsample_nearest_h
 _HANDLERS[aten.upsample_nearest2d] = _upsample_nearest_h
 _HANDLERS[aten.upsample_nearest3d] = _upsample_nearest_h
@@ -2408,15 +3709,73 @@ _HANDLERS[aten._upsample_bicubic2d_aa] = _upsample_weighted_h
 _HANDLERS[aten.grid_sampler_2d] = _grid_sampler_h
 _HANDLERS[aten.grid_sampler_3d] = _grid_sampler_h
 _HANDLERS[aten.cudnn_grid_sampler] = _cudnn_grid_sampler_h
+def _cudnn_grid_sampler_backward_h(func, args, kwargs):
+    # cudnn_grid_sampler_backward(self, grid, grad_output); bilinear, zeros
+    # padding, align_corners=True, both gradients requested.
+    reordered = (args[2], args[0], args[1], 0, 0, True, [True, True])
+    return _grid_sampler_2d_backward_h(func, reordered, kwargs)
+
+
+_HANDLERS[aten.grid_sampler_2d_backward] = _grid_sampler_2d_backward_h
+_HANDLERS[aten.grid_sampler_3d_backward] = _grid_sampler_2d_backward_h
+_HANDLERS[aten.cudnn_grid_sampler_backward] = _cudnn_grid_sampler_backward_h
 
 _HANDLERS[aten.split] = _split_h
 _HANDLERS[aten.split_with_sizes] = _split_h
 _HANDLERS[aten._safe_softmax] = _safe_softmax_h
+def _sdpa_backward_core(grad_out, q, k, v, attn_mask, is_causal, scale, like):
+    """Analytic scaled-dot-product-attention backward in DD. With
+    P = softmax(scale * Q K^T + mask) and out = P V:
+        dV = P^T dOut,  dP = dOut V^T,
+        dS = P * (dP - sum(dP*P)),  dQ = scale * dS K,  dK = scale * dS^T Q."""
+    import math as _math
+
+    qd, kd, vd = _promote(q, like), _promote(k, like), _promote(v, like)
+    go = _promote(grad_out, like)
+    e = qd.hi.size(-1)
+    scale_f = float(scale) if scale is not None else 1.0 / _math.sqrt(e)
+    _, _, p = _sdpa_math(q, k, v, attn_mask, 0.0, is_causal, scale, like)
+    pt = DD(p.hi.transpose(-1, -2).contiguous(), p.lo.transpose(-1, -2).contiguous())
+    grad_v = _matmul_dd(pt, go)
+    vt = DD(vd.hi.transpose(-1, -2).contiguous(), vd.lo.transpose(-1, -2).contiguous())
+    grad_p = _matmul_dd(go, vt)
+    dot = core.sum(core.mul(grad_p, p), dim=p.hi.dim() - 1, keepdim=True)
+    grad_s = core.mul_d(core.mul(p, core.sub(grad_p, dot)), torch.full_like(p.hi, scale_f))
+    grad_q = _matmul_dd(grad_s, kd)
+    gst = DD(grad_s.hi.transpose(-1, -2).contiguous(), grad_s.lo.transpose(-1, -2).contiguous())
+    grad_k = _matmul_dd(gst, qd)
+    return _wrap(grad_q), _wrap(grad_k), _wrap(grad_v)
+
+
+def _sdpa_flash_cpu_backward_h(func, args, kwargs):
+    grad_out, q, k, v = args[0], args[1], args[2], args[3]
+    is_causal = args[7] if len(args) > 7 else False
+    attn_mask = kwargs.get("attn_mask")
+    scale = kwargs.get("scale")
+    like = _find_dd([grad_out, q, k, v])
+    return _sdpa_backward_core(grad_out, q, k, v, attn_mask, is_causal, scale, like)
+
+
+def _sdpa_efficient_backward_h(func, args, kwargs):
+    # _scaled_dot_product_efficient_attention_backward(grad_out, q, k, v,
+    # attn_bias, out, logsumexp, philox_seed, philox_offset, dropout_p,
+    # grad_input_mask, is_causal, *, scale)
+    grad_out, q, k, v = args[0], args[1], args[2], args[3]
+    attn_mask = args[4]
+    is_causal = args[11] if len(args) > 11 else False
+    scale = kwargs.get("scale")
+    like = _find_dd([grad_out, q, k, v])
+    return _sdpa_backward_core(grad_out, q, k, v, attn_mask, is_causal, scale, like)
+
+
 _HANDLERS[aten._scaled_dot_product_flash_attention_for_cpu] = _sdpa_flash_cpu_h
 _HANDLERS[aten._scaled_dot_product_attention_math] = _sdpa_math_h
 _HANDLERS[aten._scaled_dot_product_efficient_attention] = _sdpa_efficient_h
+_HANDLERS[aten._scaled_dot_product_flash_attention_for_cpu_backward] = _sdpa_flash_cpu_backward_h
+_HANDLERS[aten._scaled_dot_product_efficient_attention_backward] = _sdpa_efficient_backward_h
 _HANDLERS[aten._embedding_bag] = _embedding_bag_h
 _HANDLERS[aten._embedding_bag_forward_only] = _embedding_bag_h
 _HANDLERS[aten._ctc_loss] = _ctc_loss_h
+_HANDLERS[aten._ctc_loss_backward] = _ctc_loss_backward_h
 _HANDLERS[aten._use_cudnn_ctc_loss] = _use_cudnn_ctc_h
 _HANDLERS[aten._use_miopen_ctc_loss] = _use_cudnn_ctc_h
