@@ -281,8 +281,33 @@ def rsqrt(x: DD) -> DD:
 
 
 def pow(x: DD, y: DD) -> DD:  # noqa: A001 - named after torch.pow
-    """x**y = exp(y * log(x)); domain x > 0 (nan otherwise, like exp/log)."""
+    """x**y = exp(y * log(x)); domain x > 0 (nan otherwise, like exp/log).
+
+    For integer exponents use pow_int, which is valid for negative bases.
+    """
     core._require_f64(x.hi, x.lo, y.hi, y.lo)
     if core._use_native(x.hi, y.hi):
         return DD(*torch.ops.torch_dd.pow_dd(*core._bc2(x, y)))
     return exp(core.mul(y, log(x)))
+
+
+def pow_int(x: DD, n: int) -> DD:
+    """x**n for integer n by binary exponentiation (valid for any base,
+    including negative and zero; n < 0 goes through one DD division).
+    Error grows with O(log2 |n|) DD multiplications."""
+    core._require_f64(x.hi, x.lo)
+    if n == 0:
+        return DD(torch.ones_like(x.hi), torch.zeros_like(x.hi))
+    m = -n if n < 0 else n
+    base = x
+    result = None
+    while m:
+        if m & 1:
+            result = base if result is None else core.mul(result, base)
+        m >>= 1
+        if m:
+            base = core.mul(base, base)
+    if n < 0:
+        one = DD(torch.ones_like(x.hi), torch.zeros_like(x.hi))
+        result = core.div(one, result)
+    return result

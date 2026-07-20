@@ -249,6 +249,18 @@ def test_pow_accuracy(device):
     assert_close_mp(dd.pow(x, y), refs, 2.0**-98)
 
 
+def test_pow_integer_exponent_negative_base(device):
+    # Integer exponents must work for negative bases (backward formulas
+    # rely on pow(result, 2)).
+    vals = [-2.5, -0.3, 1.7, -4.0]
+    x = dd.from_tensor(torch.tensor(vals, dtype=torch.float64, device=device))
+    xt = dd.DDTensor(x.hi, x.lo)
+    for n in (2, 3, -2):
+        r = torch.pow(xt, n)
+        refs = [mpmath.mpf(v) ** n for v in vals]
+        assert_close_mp(dd.DD(r.hi, r.lo), refs, 2.0**-100)
+
+
 def test_pow_exact_case(device):
     x = dd.from_tensor(torch.full((2,), 2.0, dtype=torch.float64, device=device))
     y = dd.from_tensor(torch.full((2,), 10.0, dtype=torch.float64, device=device))
@@ -305,7 +317,11 @@ def test_ddtensor_dispatch(device):
         ref = dd_fn(x)
         assert isinstance(r, dd.DDTensor)
         assert (r.hi == ref.hi).all() and (r.lo == ref.lo).all()
+    # Integral scalar exponents take the binary-exponentiation path.
     r = torch.pow(xt, 2.0)
-    two = dd.from_tensor(torch.full((), 2.0, dtype=torch.float64, device=device))
-    ref = dd.pow(x, two)
+    ref = dd.mul(x, x)
+    assert (r.hi == ref.hi).all() and (r.lo == ref.lo).all()
+    # Non-integral exponents use exp(y * log(x)).
+    r = torch.pow(xt, 2.5)
+    ref = dd.pow(x, dd.from_tensor(torch.full((), 2.5, dtype=torch.float64, device=device)))
     assert (r.hi == ref.hi).all() and (r.lo == ref.lo).all()

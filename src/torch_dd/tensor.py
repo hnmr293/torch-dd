@@ -259,10 +259,42 @@ _HANDLERS[aten.rsqrt] = _unary(mathfn.rsqrt)
 
 def _pow(func, args, kwargs):
     like = _find_dd(args[:2])
+    exponent = args[1]
+    # Integer exponents (e.g. the pow(result, 2) in backward formulas) must
+    # work for negative bases, which exp(y*log(x)) cannot.
+    if isinstance(exponent, (int, float)) and float(exponent).is_integer():
+        return _wrap(mathfn.pow_int(_promote(args[0], like), int(exponent)))
     return _wrap(mathfn.pow(_promote(args[0], like), _promote(args[1], like)))
 
 
 _HANDLERS[aten.pow] = _pow
+
+
+def _tanh_backward(func, args, kwargs):
+    # tanh_backward(grad, out) = grad * (1 - out**2), executed in DD.
+    like = _find_dd(args[:2])
+    grad = _promote(args[0], like)
+    out = _promote(args[1], like)
+    one_minus = core.add_d(core.neg(core.mul(out, out)), torch.ones_like(out.hi))
+    return _wrap(core.mul(grad, one_minus))
+
+
+_HANDLERS[aten.tanh_backward] = _tanh_backward
+
+
+def _where_handler(func, args, kwargs):
+    # where(cond, a, b): cond is a plain bool tensor; branches may be
+    # DDTensors, plain tensors, or scalars.
+    cond = args[0]
+    like = _find_dd(args[1:3])
+    a = _promote(args[1], like)
+    b = _promote(args[2], like)
+    return DDTensor(
+        torch.where(cond, a.hi, b.hi), torch.where(cond, a.lo, b.lo)
+    )
+
+
+_HANDLERS[aten.where] = _where_handler
 _HANDLERS[aten.eq] = _compare(core.eq)
 _HANDLERS[aten.ne] = _compare(core.ne)
 _HANDLERS[aten.lt] = _compare(core.lt)
