@@ -51,6 +51,10 @@ DD_HOSTDEV void two_prod(double a, double b, double& p, double& e) {
 DD_HOSTDEV dd2 dd_add(const dd2& x, const dd2& y) {
   double s1, s2, t1, t2;
   two_sum(x.hi, y.hi, s1, s2);
+  // A non-finite hi sum poisons the error terms (inf - inf = nan inside
+  // two_sum, turning even the hi word into nan); fall back to the IEEE
+  // double result so inf/nan propagate as they would in float64.
+  if (!isfinite(s1)) return {s1, 0.0};
   two_sum(x.lo, y.lo, t1, t2);
   s2 = s2 + t1;
   quick_two_sum(s1, s2, s1, s2);
@@ -83,6 +87,7 @@ DD_HOSTDEV dd2 dd_abs(const dd2& x) { return x.hi < 0.0 ? dd_neg(x) : x; }
 DD_HOSTDEV dd2 dd_add_d(const dd2& x, double d) {
   double s1, s2;
   two_sum(x.hi, d, s1, s2);
+  if (!isfinite(s1)) return {s1, 0.0};
   s2 = s2 + x.lo;
   dd2 r;
   quick_two_sum(s1, s2, r.hi, r.lo);

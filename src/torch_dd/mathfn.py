@@ -291,17 +291,34 @@ def pow(x: DD, y: DD) -> DD:  # noqa: A001 - named after torch.pow
     return exp(core.mul(y, log(x)))
 
 
+def _shift_neg_inf_safe(x: DD, m: DD) -> DD:
+    """x - m, preserving -inf entries of x: the DD subtraction turns
+    -inf - finite into (nan, nan) via -inf - (-inf) inside two_sum, which
+    would then dodge exp's underflow guard."""
+    s = core.sub(x, m)
+    neg = torch.isneginf(x.hi)
+    return DD(
+        torch.where(neg, x.hi, s.hi), torch.where(neg, torch.zeros_like(s.lo), s.lo)
+    )
+
+
 def softmax(x: DD, dim: int) -> DD:
-    """Numerically stable softmax: shift by the row max before exp."""
+    """Numerically stable softmax: shift by the row max before exp.
+    -inf entries (masking sentinels) contribute exact zeros."""
     m = core.amax(x, dim=dim, keepdim=True)
-    e = exp(core.sub(x, m))
+    e = exp(_shift_neg_inf_safe(x, m))
     return core.div(e, core.sum(e, dim=dim, keepdim=True))
 
 
 def log_softmax(x: DD, dim: int) -> DD:
     m = core.amax(x, dim=dim, keepdim=True)
-    xs = core.sub(x, m)
-    return core.sub(xs, log(core.sum(exp(xs), dim=dim, keepdim=True)))
+    xs = _shift_neg_inf_safe(x, m)
+    out = core.sub(xs, log(core.sum(exp(xs), dim=dim, keepdim=True)))
+    neg = torch.isneginf(x.hi)
+    return DD(
+        torch.where(neg, x.hi, out.hi),
+        torch.where(neg, torch.zeros_like(out.lo), out.lo),
+    )
 
 
 _ERF_TAYLOR_LIMIT = 1.0

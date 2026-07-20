@@ -112,7 +112,16 @@ def add(x: DD, y: DD) -> DD:
     s_lo = s_lo + t_hi
     s_hi, s_lo = quick_two_sum(s_hi, s_lo)
     s_lo = s_lo + t_lo
-    return DD(*quick_two_sum(s_hi, s_lo))
+    hi, lo = quick_two_sum(s_hi, s_lo)
+    # A non-finite hi sum poisons the error terms (inf - inf = nan inside
+    # two_sum, turning even the hi word into nan); fall back to the IEEE
+    # double result so inf/nan propagate as they would in float64.
+    naive = x.hi + y.hi
+    special = ~torch.isfinite(naive)
+    return DD(
+        torch.where(special, naive, hi),
+        torch.where(special, torch.zeros_like(lo), lo),
+    )
 
 
 def add_d(x: DD, d: Tensor) -> DD:
@@ -122,7 +131,13 @@ def add_d(x: DD, d: Tensor) -> DD:
         return DD(*torch.ops.torch_dd.add_dd_d(*_bc_d(x, d)))
     s_hi, s_lo = two_sum(x.hi, d)
     s_lo = s_lo + x.lo
-    return DD(*quick_two_sum(s_hi, s_lo))
+    hi, lo = quick_two_sum(s_hi, s_lo)
+    naive = x.hi + d
+    special = ~torch.isfinite(naive)
+    return DD(
+        torch.where(special, naive, hi),
+        torch.where(special, torch.zeros_like(lo), lo),
+    )
 
 
 def neg(x: DD) -> DD:

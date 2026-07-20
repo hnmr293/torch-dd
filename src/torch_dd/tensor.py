@@ -119,9 +119,22 @@ def _promote(v, like: DDTensor) -> DD:
         return DD(v._hi, v._lo)
     if isinstance(v, Tensor):
         if v.dtype != torch.float64:
-            raise TypeError(
-                f"cannot mix DDTensor with a {v.dtype} tensor; convert it explicitly"
-            )
+            # Integer/bool operands promote exactly (torch promotion rules);
+            # float dtypes below f64 would silently lose precision, so they
+            # must be converted explicitly.
+            if v.dtype in (
+                torch.bool,
+                torch.uint8,
+                torch.int8,
+                torch.int16,
+                torch.int32,
+                torch.int64,
+            ):
+                v = v.to(torch.float64)
+            else:
+                raise TypeError(
+                    f"cannot mix DDTensor with a {v.dtype} tensor; convert it explicitly"
+                )
         hi = v
         if hi.device != like._hi.device and hi.dim() == 0:
             # Python scalars arrive as wrapped 0-dim CPU tensors.
@@ -1855,3 +1868,548 @@ _HANDLERS[aten.floor] = _unary_exact(_floor_dd)
 _HANDLERS[aten.ceil] = _unary_exact(_ceil_dd)
 _HANDLERS[aten.trunc] = _unary_exact(_trunc_dd)
 _HANDLERS[aten.round] = _unary_exact(_round_dd)
+
+
+# ------------------------------------------------- nn.functional (4b-3)
+
+
+def _split_h(func, args, kwargs):
+    x = args[0]
+    size = args[1]
+    d = args[2] if len(args) > 2 else kwargs.get("dim", 0)
+    his = torch.split(x._hi, size, d)
+    los = torch.split(x._lo, size, d)
+    return [DDTensor(h, l) for h, l in zip(his, los)]
+
+
+def _matmul_dd(a: DD, b: DD) -> DD:
+    """Batched matmul over leading dims via per-batch core.mm."""
+    if a.hi.dim() == 2:
+        return core.mm(a, b)
+    lead = a.hi.shape[:-2]
+    m, k = a.hi.shape[-2:]
+    n = b.hi.shape[-1]
+    af = DD(a.hi.reshape(-1, m, k), a.lo.reshape(-1, m, k))
+    bf = DD(b.hi.reshape(-1, k, n), b.lo.reshape(-1, k, n))
+    outs = [
+        core.mm(DD(af.hi[i], af.lo[i]), DD(bf.hi[i], bf.lo[i]))
+        for i in range(af.hi.size(0))
+    ]
+    hi = torch.stack([o.hi for o in outs]).reshape(*lead, m, n)
+    lo = torch.stack([o.lo for o in outs]).reshape(*lead, m, n)
+    return DD(hi, lo)
+
+
+def _logsumexp_lastdim(x: DD) -> DD:
+    m = core.amax(x, dim=x.hi.dim() - 1, keepdim=True)
+    shifted = mathfn._shift_neg_inf_safe(x, m)
+    total = core.sum(mathfn.exp(shifted), dim=x.hi.dim() - 1, keepdim=True)
+    lse = core.add(m, mathfn.log(total))
+    return DD(lse.hi.squeeze(-1), lse.lo.squeeze(-1))
+
+
+def _sdpa_math(q, k, v, attn_mask, dropout_p, is_causal, scale, like):
+    import math as _math
+
+    qd = _promote(q, like)
+    kd = _promote(k, like)
+    vd = _promote(v, like)
+    e = qd.hi.size(-1)
+    scale_f = float(scale) if scale is not None else 1.0 / _math.sqrt(e)
+    kt = DD(kd.hi.transpose(-1, -2), kd.lo.transpose(-1, -2))
+    scores = _matmul_dd(qd, kt)
+    scores = core.mul_d(scores, torch.full_like(scores.hi, scale_f))
+    neg_inf = DD(
+        torch.full_like(scores.hi, -torch.inf), torch.zeros_like(scores.hi)
+    )
+    if is_causal:
+        lq, s = scores.hi.shape[-2:]
+        keep = torch.ones(lq, s, dtype=torch.bool, device=scores.hi.device).tril()
+        scores = core._where_dd(keep, scores, neg_inf)
+    if attn_mask is not None:
+        if attn_mask.dtype == torch.bool:
+            scores = core._where_dd(attn_mask, scores, neg_inf)
+        else:
+            scores = core.add(scores, _promote(attn_mask, like))
+    dim = scores.hi.dim() - 1
+    attn = mathfn.softmax(scores, dim)
+    # Rows that are entirely masked produce nan through softmax; keep torch
+    # math-backend semantics (safe_softmax zeroes them when used).
+    lse = _logsumexp_lastdim(scores)
+    if dropout_p and dropout_p > 0:
+        keep = torch.rand_like(attn.hi) >= dropout_p
+        scale_d = torch.full_like(attn.hi, 1.0 / (1.0 - dropout_p))
+        attn = core._where_dd(
+            keep, core.mul_d(attn, scale_d), DD(torch.zeros_like(attn.hi), torch.zeros_like(attn.hi))
+        )
+    out = _matmul_dd(attn, vd)
+    return out, lse, attn
+
+
+def _sdpa_flash_cpu_h(func, args, kwargs):
+    q, k, v = args[0], args[1], args[2]
+    dropout_p = args[3] if len(args) > 3 else 0.0
+    is_causal = args[4] if len(args) > 4 else False
+    attn_mask = kwargs.get("attn_mask")
+    scale = kwargs.get("scale")
+    like = _find_dd(args[:3])
+    out, lse, _ = _sdpa_math(q, k, v, attn_mask, dropout_p, is_causal, scale, like)
+    return _wrap(out), _wrap(lse)
+
+
+def _sdpa_math_h(func, args, kwargs):
+    q, k, v = args[0], args[1], args[2]
+    attn_mask = args[3] if len(args) > 3 else None
+    dropout_p = args[4] if len(args) > 4 else 0.0
+    is_causal = args[5] if len(args) > 5 else False
+    scale = kwargs.get("scale")
+    like = _find_dd(args[:3])
+    out, _, attn = _sdpa_math(q, k, v, attn_mask, dropout_p, is_causal, scale, like)
+    return _wrap(out), _wrap(attn)
+
+
+def _sdpa_efficient_h(func, args, kwargs):
+    q, k, v, attn_bias = args[0], args[1], args[2], args[3]
+    is_causal = args[5] if len(args) > 5 else False
+    dropout_p = kwargs.get("dropout_p", args[6] if len(args) > 6 else 0.0)
+    scale = kwargs.get("scale")
+    like = _find_dd(args[:3])
+    out, lse, _ = _sdpa_math(q, k, v, attn_bias, dropout_p, is_causal, scale, like)
+    seed = torch.zeros((), dtype=torch.int64, device=out.hi.device)
+    return _wrap(out), _wrap(lse), seed, seed.clone()
+
+
+def _safe_softmax_h(func, args, kwargs):
+    x, dim = args[0], args[1]
+    sm = mathfn.softmax(_dd(x), dim)
+    fully_masked = (torch.isinf(x._hi) & (x._hi < 0)).all(dim=dim, keepdim=True)
+    zero = DD(torch.zeros_like(sm.hi), torch.zeros_like(sm.lo))
+    return _wrap(core._where_dd(fully_masked.expand_as(sm.hi), zero, sm))
+
+
+def _embedding_bag_h(func, args, kwargs):
+    weight, indices, offsets = args[0], args[1], args[2]
+    mode = args[4] if len(args) > 4 else 0
+    per_sample_weights = args[6] if len(args) > 6 else None
+    include_last = args[7] if len(args) > 7 else False
+    padding_idx = args[8] if len(args) > 8 else None
+    wd = _dd(weight)
+    n_idx = indices.numel()
+    dim = wd.hi.size(1)
+    n_bags = offsets.numel() - (1 if include_last else 0)
+    device = wd.hi.device
+    out_hi = torch.zeros(n_bags, dim, dtype=torch.float64, device=device)
+    out_lo = torch.zeros_like(out_hi)
+    offset2bag = torch.zeros(n_idx, dtype=torch.int64, device=device)
+    bag_size = torch.zeros(n_bags, dtype=torch.int64, device=device)
+    max_indices = torch.zeros(n_bags, dim, dtype=torch.int64, device=device)
+    off = offsets.cpu().tolist()
+    for b in range(n_bags):
+        start = off[b]
+        end = off[b + 1] if b + 1 < len(off) else n_idx
+        sel = indices[start:end]
+        if padding_idx is not None and padding_idx >= 0:
+            keep = sel != padding_idx
+            sel = sel[keep]
+        offset2bag[start:end] = b
+        bag_size[b] = sel.numel()
+        if sel.numel() == 0:
+            continue
+        emb = DD(wd.hi[sel], wd.lo[sel])  # (k, dim)
+        if per_sample_weights is not None:
+            psw = _promote(per_sample_weights, weight)
+            w_slice = DD(
+                psw.hi[start:end].unsqueeze(1), psw.lo[start:end].unsqueeze(1)
+            )
+            emb = core.mul(emb, w_slice)
+        if mode == 2:
+            vals = core.amax(emb, dim=0)
+            mask = core.eq(emb, DD(vals.hi.unsqueeze(0), vals.lo.unsqueeze(0)))
+            local = torch.argmax(mask.to(torch.int8), dim=0)
+            max_indices[b] = sel[local]
+            out_hi[b], out_lo[b] = vals.hi, vals.lo
+        else:
+            total = core.sum(emb, dim=0)
+            if mode == 1:
+                total = core.mean(emb, dim=0)
+            out_hi[b], out_lo[b] = total.hi, total.lo
+    return (
+        DDTensor(out_hi, out_lo),
+        offset2bag,
+        bag_size,
+        max_indices,
+    )
+
+
+def _use_cudnn_ctc_h(func, args, kwargs):
+    return False
+
+
+def _ctc_loss_h(func, args, kwargs):
+    logp, targets, input_lengths, target_lengths = args[0], args[1], args[2], args[3]
+    blank = args[4] if len(args) > 4 else 0
+    zero_infinity = args[5] if len(args) > 5 else False
+    ld = _dd(logp)  # (T, N, C)
+    t_steps, n, _ = ld.hi.shape
+    device = ld.hi.device
+    if targets.dim() == 1:
+        # Concatenated form: repack into a padded (N, L) tensor.
+        tl = target_lengths.cpu().tolist()
+        l_max = max(tl) if tl else 0
+        packed = torch.zeros(n, l_max, dtype=targets.dtype, device=device)
+        pos = 0
+        for i, l in enumerate(tl):
+            packed[i, :l] = targets[pos : pos + l]
+            pos += l
+        targets = packed
+    l_max = targets.size(1)
+    s = 2 * l_max + 1
+    ext = torch.full((n, s), blank, dtype=torch.int64, device=device)
+    ext[:, 1::2] = targets
+    tlen = target_lengths.to(device)
+    ilen = input_lengths.to(device)
+    valid_s = (
+        torch.arange(s, device=device).unsqueeze(0) <= (2 * tlen).unsqueeze(1)
+    )
+    skip_ok = torch.zeros(n, s, dtype=torch.bool, device=device)
+    skip_ok[:, 2:] = (ext[:, 2:] != blank) & (ext[:, 2:] != ext[:, :-2])
+
+    ninf = torch.full((n, s), -torch.inf, dtype=torch.float64, device=device)
+    neg_inf_dd = DD(ninf, torch.zeros_like(ninf))
+
+    def emit(t):
+        lt = DD(ld.hi[t], ld.lo[t])
+        return DD(
+            torch.gather(lt.hi, 1, ext), torch.gather(lt.lo, 1, ext)
+        )
+
+    def shift(a: DD, by: int) -> DD:
+        hi = torch.cat([ninf[:, :by], a.hi[:, :-by]], dim=1) if by else a.hi
+        lo = torch.cat([torch.zeros_like(ninf[:, :by]), a.lo[:, :-by]], dim=1) if by else a.lo
+        return DD(hi, lo)
+
+    def lse3(a: DD, b: DD, c: DD) -> DD:
+        m = core._where_dd(core.gt(a, b), a, b)
+        m = core._where_dd(core.gt(m, c), m, c)
+        finite = ~(torch.isinf(m.hi) & (m.hi < 0))
+        m_safe = DD(torch.where(finite, m.hi, torch.zeros_like(m.hi)), m.lo)
+        total = core.add(
+            core.add(
+                mathfn.exp(mathfn._shift_neg_inf_safe(a, m_safe)),
+                mathfn.exp(mathfn._shift_neg_inf_safe(b, m_safe)),
+            ),
+            mathfn.exp(mathfn._shift_neg_inf_safe(c, m_safe)),
+        )
+        r = core.add(m_safe, mathfn.log(total))
+        fill = DD(torch.full_like(m.hi, -torch.inf), torch.zeros_like(m.lo))
+        return core._where_dd(finite, r, fill)
+
+    alpha = neg_inf_dd
+    e0 = emit(0)
+    init_mask = torch.zeros(n, s, dtype=torch.bool, device=device)
+    init_mask[:, 0] = True
+    init_mask[:, 1] = tlen > 0
+    alpha = core._where_dd(init_mask, e0, alpha)
+    for t in range(1, t_steps):
+        a1 = shift(alpha, 1)
+        a2 = core._where_dd(skip_ok, shift(alpha, 2), neg_inf_dd)
+        new = core.add(lse3(alpha, a1, a2), emit(t))
+        new = core._where_dd(valid_s, new, neg_inf_dd)
+        active = (t < ilen).unsqueeze(1).expand(n, s)
+        alpha = core._where_dd(active, new, alpha)
+    ar = torch.arange(n, device=device)
+    idx_last = 2 * tlen
+    idx_prev = torch.clamp(2 * tlen - 1, min=0)
+    l1 = DD(alpha.hi[ar, idx_last], alpha.lo[ar, idx_last])
+    l2 = DD(alpha.hi[ar, idx_prev], alpha.lo[ar, idx_prev])
+    l2 = core._where_dd(tlen > 0, l2, DD(
+        torch.full_like(l1.hi, -torch.inf), torch.zeros_like(l1.hi)
+    ))
+    stacked = DD(torch.stack([l1.hi, l2.hi], 1), torch.stack([l1.lo, l2.lo], 1))
+    pad3 = DD(
+        torch.full_like(stacked.hi[:, :1], -torch.inf),
+        torch.zeros_like(stacked.lo[:, :1]),
+    )
+    total = lse3(
+        DD(stacked.hi[:, 0], stacked.lo[:, 0]),
+        DD(stacked.hi[:, 1], stacked.lo[:, 1]),
+        DD(pad3.hi[:, 0], pad3.lo[:, 0]),
+    )
+    nll = core.neg(total)
+    if zero_infinity:
+        inf_mask = torch.isinf(nll.hi)
+        nll = core._where_dd(
+            inf_mask, DD(torch.zeros_like(nll.hi), torch.zeros_like(nll.lo)), nll
+        )
+    log_alpha = torch.zeros(n, t_steps, s, dtype=torch.float64, device=device)
+    return _wrap(nll), log_alpha
+
+
+# ------------------------------------------------------------- interpolate
+
+
+def _upsample_nearest_h(func, args, kwargs):
+    # Nearest modes only gather: probing the plain op with flat source
+    # indices recovers ATen's exact index selection for every argument
+    # combination (size vs. scale_factor, exact variants, all ranks).
+    x = args[0]
+    xd = DD(x._hi, x._lo)
+    spatial = xd.hi.shape[2:]
+    numel = 1
+    for s in spatial:
+        numel *= s
+    flat = torch.arange(numel, dtype=torch.float64, device=xd.hi.device)
+    src = func(flat.reshape(1, 1, *spatial), *args[1:], **kwargs)
+    idx = src.reshape(-1).to(torch.int64)
+    n, c = xd.hi.shape[:2]
+    out_sp = src.shape[2:]
+    hi = xd.hi.reshape(n, c, -1).index_select(2, idx).reshape(n, c, *out_sp)
+    lo = xd.lo.reshape(n, c, -1).index_select(2, idx).reshape(n, c, *out_sp)
+    return DDTensor(hi, lo)
+
+
+def _upsample_weighted_h(func, args, kwargs):
+    # The weighted modes (linear/bilinear/trilinear/bicubic and the -aa
+    # variants) are separable linear maps per spatial axis. Probing the
+    # plain op with an identity basis on the channel axis (other axes of
+    # size 1) yields ATen's exact float64 weight matrix for that axis; the
+    # contraction with the input is then done in DD via mm.
+    x = args[0]
+    r = DD(x._hi, x._lo)
+    out_size = list(args[1])
+    align_corners = args[2]
+    d = len(out_size)
+    scales = list(args[3:]) + [None] * (d - len(args[3:]))
+    for a in range(d):
+        cur = list(r.hi.shape[2:])
+        in_a = cur[a]
+        out_a = out_size[a]
+        # Basis images stacked on the batch axis; the other axes keep their
+        # current size and map to themselves (identity resampling is exact,
+        # so it cannot contaminate the probed axis). Degenerate size-1 axes
+        # must be avoided: the -aa kernels return wrong weights for them.
+        eye = torch.eye(in_a, dtype=torch.float64, device=r.hi.device)
+        shape = [in_a, 1] + [1] * d
+        shape[2 + a] = in_a
+        probe = eye.reshape(shape).expand(in_a, 1, *cur).contiguous()
+        p_out = list(cur)
+        p_out[a] = out_a
+        p_scales = [scales[j] if j == a else None for j in range(d)]
+        w = func(probe, p_out, align_corners, *p_scales)
+        sel = [slice(None), 0] + [0] * d
+        sel[2 + a] = slice(None)
+        wm = w[tuple(sel)].contiguous()  # weight[source, dest], (in_a, out_a)
+        perm = list(range(r.hi.dim()))
+        perm.append(perm.pop(2 + a))
+        hi_p = r.hi.permute(perm)
+        lo_p = r.lo.permute(perm)
+        lead = hi_p.shape[:-1]
+        m = 1
+        for s in lead:
+            m *= s
+        prod = core.mm(
+            DD(hi_p.reshape(m, in_a), lo_p.reshape(m, in_a)),
+            DD(wm, torch.zeros_like(wm)),
+        )
+        inv = [0] * len(perm)
+        for i, p in enumerate(perm):
+            inv[p] = i
+        r = DD(
+            prod.hi.reshape(*lead, out_a).permute(inv),
+            prod.lo.reshape(*lead, out_a).permute(inv),
+        )
+    return DDTensor(r.hi.contiguous(), r.lo.contiguous())
+
+
+# ------------------------------------------------------------- grid_sample
+
+
+def _gs_unnormalize(coord, size, align_corners):
+    if align_corners:
+        return (coord + 1.0) / 2.0 * (size - 1)
+    return ((coord + 1.0) * size - 1.0) / 2.0
+
+
+def _gs_reflect(x, twice_low, twice_high):
+    if twice_low == twice_high:
+        return torch.zeros_like(x)
+    mn = twice_low / 2.0
+    span = (twice_high - twice_low) / 2.0
+    xa = (x - mn).abs()
+    extra = torch.fmod(xa, span)
+    flips = torch.floor(xa / span)
+    even = torch.fmod(flips, 2.0) == 0
+    return torch.where(even, extra + mn, span - extra + mn)
+
+
+def _gs_compute(coord, size, padding_mode, align_corners):
+    """ATen grid_sampler coordinate pipeline: unnormalize, then the
+    padding transform (border clamp / reflect + clamp; zeros untouched)."""
+    x = _gs_unnormalize(coord, size, align_corners)
+    if padding_mode == 1:  # border
+        x = x.clamp(0.0, float(size - 1))
+    elif padding_mode == 2:  # reflection
+        if align_corners:
+            x = _gs_reflect(x, 0.0, 2.0 * (size - 1))
+        else:
+            x = _gs_reflect(x, -1.0, 2.0 * size - 1.0)
+        x = x.clamp(0.0, float(size - 1))
+    return x
+
+
+def _gs_gather(xd, lin, n, c, out_sp):
+    q = 1
+    for s in out_sp:
+        q *= s
+    idx = lin.reshape(n, 1, q).expand(n, c, q)
+    hi = xd.hi.reshape(n, c, -1).gather(2, idx).reshape(n, c, *out_sp)
+    lo = xd.lo.reshape(n, c, -1).gather(2, idx).reshape(n, c, *out_sp)
+    return DD(hi, lo)
+
+
+def _grid_sampler_math(xd, grid, interp, padding, align_corners):
+    """Shared 2-D/3-D grid sampler. Coordinates and their fractional parts
+    follow ATen's float64 formulas; the tap combination runs in DD."""
+    n, c = xd.hi.shape[:2]
+    sizes = list(xd.hi.shape[2:])  # (H, W) or (D, H, W)
+    nd = len(sizes)
+    out_sp = grid.shape[1:-1]
+    # grid's last dim orders coordinates x, y[, z] = reversed spatial axes.
+    coords = [
+        grid[..., nd - 1 - a].to(torch.float64) for a in range(nd)
+    ]  # per spatial axis
+    strides = [1] * nd
+    for a in range(nd - 2, -1, -1):
+        strides[a] = strides[a + 1] * sizes[a + 1]
+    zero = DD(
+        torch.zeros(n, *out_sp, dtype=torch.float64, device=xd.hi.device),
+        torch.zeros(n, *out_sp, dtype=torch.float64, device=xd.hi.device),
+    )
+    one = torch.ones_like(zero.hi)
+
+    def accumulate(tap_indices, weight_dd, valid):
+        lin = torch.zeros_like(tap_indices[0])
+        for a in range(nd):
+            lin = lin + tap_indices[a].clamp(0, sizes[a] - 1) * strides[a]
+        v = _gs_gather(xd, lin, n, c, out_sp)
+        term = core.mul(v, DD(weight_dd.hi.unsqueeze(1), weight_dd.lo.unsqueeze(1)))
+        keep = valid.unsqueeze(1)
+        return DD(
+            torch.where(keep, term.hi, torch.zeros_like(term.hi)),
+            torch.where(keep, term.lo, torch.zeros_like(term.lo)),
+        )
+
+    if interp == 0:  # bilinear / trilinear
+        cs = [_gs_compute(coords[a], sizes[a], padding, align_corners) for a in range(nd)]
+        f = [torch.floor(c_) for c_ in cs]
+        lam = [cs[a] - f[a] for a in range(nd)]
+        base = [f_.to(torch.int64) for f_ in f]
+        acc = None
+        for corner in range(2**nd):
+            w = DD(one, torch.zeros_like(one))
+            idxs = []
+            valid = torch.ones_like(one, dtype=torch.bool)
+            for a in range(nd):
+                bit = (corner >> a) & 1
+                la = DD(lam[a], torch.zeros_like(lam[a]))
+                wa = la if bit else core.sub(DD(one, torch.zeros_like(one)), la)
+                w = core.mul(w, wa)
+                ia = base[a] + bit
+                idxs.append(ia)
+                valid &= (ia >= 0) & (ia < sizes[a])
+            term = accumulate(idxs, w, valid)
+            acc = term if acc is None else core.add(acc, term)
+        out = acc
+    elif interp == 1:  # nearest (std::nearbyint = round half to even)
+        cs = [_gs_compute(coords[a], sizes[a], padding, align_corners) for a in range(nd)]
+        idxs = [torch.round(c_).to(torch.int64) for c_ in cs]
+        valid = torch.ones_like(one, dtype=torch.bool)
+        for a in range(nd):
+            valid &= (idxs[a] >= 0) & (idxs[a] < sizes[a])
+        out = accumulate(idxs, DD(one, torch.zeros_like(one)), valid)
+    else:  # bicubic, 2-D only; taps get the padding transform individually
+        assert nd == 2
+
+        def cubic_weights(t):
+            # ATen's cubic convolution with A = -0.75, evaluated in f64.
+            A = -0.75
+            w0 = ((A * (t + 1.0) - 5.0 * A) * (t + 1.0) + 8.0 * A) * (t + 1.0) - 4.0 * A
+            w1 = ((A + 2.0) * t - (A + 3.0)) * t * t + 1.0
+            u = 1.0 - t
+            w2 = ((A + 2.0) * u - (A + 3.0)) * u * u + 1.0
+            w3 = ((A * (2.0 - t) - 5.0 * A) * (2.0 - t) + 8.0 * A) * (2.0 - t) - 4.0 * A
+            return [w0, w1, w2, w3]
+
+        un = [_gs_unnormalize(coords[a], sizes[a], align_corners) for a in range(2)]
+        f = [torch.floor(u_) for u_ in un]
+        wts = [cubic_weights(un[a] - f[a]) for a in range(2)]
+        acc = None
+        for i in range(4):
+            for j in range(4):
+                tap = [f[0] - 1.0 + i, f[1] - 1.0 + j]
+                idxs = []
+                valid = torch.ones_like(one, dtype=torch.bool)
+                for a in range(2):
+                    t_ = tap[a]
+                    if padding == 1:
+                        t_ = t_.clamp(0.0, float(sizes[a] - 1))
+                    elif padding == 2:
+                        if align_corners:
+                            t_ = _gs_reflect(t_, 0.0, 2.0 * (sizes[a] - 1))
+                        else:
+                            t_ = _gs_reflect(t_, -1.0, 2.0 * sizes[a] - 1.0)
+                        t_ = t_.clamp(0.0, float(sizes[a] - 1))
+                    ia = t_.trunc().to(torch.int64)
+                    idxs.append(ia)
+                    valid &= (t_ >= 0) & (t_ <= sizes[a] - 1)
+                w = core.mul_d(
+                    DD(wts[0][i], torch.zeros_like(one)), wts[1][j]
+                )
+                term = accumulate(idxs, w, valid)
+                acc = term if acc is None else core.add(acc, term)
+        out = acc
+    return DDTensor(out.hi, out.lo)
+
+
+def _grid_sampler_h(func, args, kwargs):
+    x, grid = args[0], args[1]
+    xd = _promote(x, _find_dd(args[:2]))
+    g = grid._hi if isinstance(grid, DDTensor) else grid
+    return _grid_sampler_math(xd, g, args[2], args[3], args[4])
+
+
+def _cudnn_grid_sampler_h(func, args, kwargs):
+    # cudnn_grid_sampler is bilinear, zeros padding, align_corners=True.
+    x, grid = args[0], args[1]
+    xd = _promote(x, _find_dd(args[:2]))
+    g = grid._hi if isinstance(grid, DDTensor) else grid
+    return _grid_sampler_math(xd, g, 0, 0, True)
+
+
+_HANDLERS[aten.upsample_nearest1d] = _upsample_nearest_h
+_HANDLERS[aten.upsample_nearest2d] = _upsample_nearest_h
+_HANDLERS[aten.upsample_nearest3d] = _upsample_nearest_h
+_HANDLERS[aten._upsample_nearest_exact1d] = _upsample_nearest_h
+_HANDLERS[aten._upsample_nearest_exact2d] = _upsample_nearest_h
+_HANDLERS[aten._upsample_nearest_exact3d] = _upsample_nearest_h
+_HANDLERS[aten.upsample_linear1d] = _upsample_weighted_h
+_HANDLERS[aten.upsample_bilinear2d] = _upsample_weighted_h
+_HANDLERS[aten.upsample_trilinear3d] = _upsample_weighted_h
+_HANDLERS[aten.upsample_bicubic2d] = _upsample_weighted_h
+_HANDLERS[aten._upsample_bilinear2d_aa] = _upsample_weighted_h
+_HANDLERS[aten._upsample_bicubic2d_aa] = _upsample_weighted_h
+_HANDLERS[aten.grid_sampler_2d] = _grid_sampler_h
+_HANDLERS[aten.grid_sampler_3d] = _grid_sampler_h
+_HANDLERS[aten.cudnn_grid_sampler] = _cudnn_grid_sampler_h
+
+_HANDLERS[aten.split] = _split_h
+_HANDLERS[aten.split_with_sizes] = _split_h
+_HANDLERS[aten._safe_softmax] = _safe_softmax_h
+_HANDLERS[aten._scaled_dot_product_flash_attention_for_cpu] = _sdpa_flash_cpu_h
+_HANDLERS[aten._scaled_dot_product_attention_math] = _sdpa_math_h
+_HANDLERS[aten._scaled_dot_product_efficient_attention] = _sdpa_efficient_h
+_HANDLERS[aten._embedding_bag] = _embedding_bag_h
+_HANDLERS[aten._embedding_bag_forward_only] = _embedding_bag_h
+_HANDLERS[aten._ctc_loss] = _ctc_loss_h
+_HANDLERS[aten._use_cudnn_ctc_loss] = _use_cudnn_ctc_h
+_HANDLERS[aten._use_miopen_ctc_loss] = _use_cudnn_ctc_h
