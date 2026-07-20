@@ -252,3 +252,25 @@ def test_autograd_mm(device):
         refs = dd_to_mp(row_sums)
         for v, r in zip(vals, refs):
             assert abs((v - r) / r) < 2.0**-95
+
+
+def test_dtype_conversion_leaves_dd(device):
+    # An explicit dtype!=float64 is an explicit request to leave DD
+    # precision: the result is a plain tensor of that dtype (hi rounded).
+    x, _ = make_pair(16, 60, device)
+    xt = wrap(x)
+    f32 = xt.float()
+    assert type(f32) is torch.Tensor and f32.dtype == torch.float32
+    assert (f32 == x.hi.float()).all()
+    f16 = xt.to(torch.float16)
+    assert type(f16) is torch.Tensor and f16.dtype == torch.float16
+    s = torch.sum(xt, dtype=torch.float32)
+    assert type(s) is torch.Tensor and s.dtype == torch.float32
+    assert s == x.hi.to(torch.float32).sum()
+    m = xt.mean(dtype=torch.float32)
+    assert type(m) is torch.Tensor and m.dtype == torch.float32
+    e = xt.new_empty((2, 3), dtype=torch.float32)
+    assert type(e) is torch.Tensor and e.dtype == torch.float32
+    # dtype=float64 stays in DD.
+    assert isinstance(xt.to(torch.float64), DDTensor)
+    assert isinstance(torch.sum(xt, dtype=torch.float64), DDTensor)

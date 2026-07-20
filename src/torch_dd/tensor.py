@@ -166,8 +166,11 @@ def _compare(core_fn):
 
 def _sum(func, args, kwargs):
     x = args[0]
-    if kwargs.get("dtype") not in (None, torch.float64):
-        raise NotImplementedError("sum with dtype conversion is not supported")
+    dtype = kwargs.get("dtype")
+    if dtype not in (None, torch.float64):
+        # Explicit dtype: torch semantics (cast, then reduce) on a plain tensor.
+        return func(x._hi.to(dtype), *args[1:],
+                    **{k: v for k, v in kwargs.items() if k != "dtype"})
     pair = DD(x._hi, x._lo)
     dims = args[1] if len(args) > 1 else None
     keepdim = args[2] if len(args) > 2 else kwargs.get("keepdim", False)
@@ -217,11 +220,11 @@ def _passthrough(func, args, kwargs):
 
 def _to_copy(func, args, kwargs):
     x = args[0]
-    if kwargs.get("dtype") not in (None, torch.float64):
-        raise TypeError(
-            "DDTensor cannot be converted to another dtype; use .hi for a "
-            "float64 approximation"
-        )
+    dtype = kwargs.get("dtype")
+    if dtype not in (None, torch.float64):
+        # An explicit non-float64 dtype is an explicit request to leave DD
+        # precision: return a plain tensor (hi carries the rounded value).
+        return func(x._hi, **{k: v for k, v in kwargs.items()})
     passed = {k: v for k, v in kwargs.items() if k != "dtype"}
     return DDTensor(func(x._hi, **passed), func(x._lo, **passed))
 
@@ -246,6 +249,7 @@ _HANDLERS[aten.reciprocal] = _reciprocal
 _HANDLERS[aten.abs] = _unary(core.abs)
 _HANDLERS[aten.sqrt] = _unary(core.sqrt)
 _HANDLERS[aten.sgn] = _sgn
+_HANDLERS[aten.sign] = _sgn
 _HANDLERS[aten.exp] = _unary(mathfn.exp)
 _HANDLERS[aten.log] = _unary(mathfn.log)
 _HANDLERS[aten.sin] = _unary(mathfn.sin)
@@ -554,8 +558,10 @@ def _extreme_h(largest):
 
 def _mean_h(func, args, kwargs):
     x = args[0]
-    if kwargs.get("dtype") not in (None, torch.float64):
-        raise NotImplementedError("mean with dtype conversion is not supported")
+    dtype = kwargs.get("dtype")
+    if dtype not in (None, torch.float64):
+        return func(x._hi.to(dtype), *args[1:],
+                    **{k: v for k, v in kwargs.items() if k != "dtype"})
     pair = _dd(x)
     dims = args[1] if len(args) > 1 else None
     if dims is None:
@@ -1254,8 +1260,11 @@ def _sqrt__h(func, args, kwargs):
 def _new_empty_h(func, args, kwargs):
     x = args[0]
     size = args[1]
-    if kwargs.get("dtype") not in (None, torch.float64):
-        raise NotImplementedError("new_empty with dtype conversion is not supported")
+    dtype = kwargs.get("dtype")
+    if dtype not in (None, torch.float64):
+        return torch.zeros(
+            size, dtype=dtype, device=kwargs.get("device", x._hi.device)
+        )
     hi = torch.zeros(size, dtype=torch.float64, device=x._hi.device)
     return DDTensor(hi, torch.zeros_like(hi))
 
@@ -1345,3 +1354,504 @@ _HANDLERS[aten._trilinear] = _trilinear_h
 _HANDLERS[aten.max] = _extreme_dim_h(True)
 _HANDLERS[aten.min] = _extreme_dim_h(False)
 _HANDLERS[aten.scatter_] = _scatter__h
+
+
+# ------------------------------------------------- nn.functional (4b-2)
+
+import itertools as _itertools
+
+
+def _pad_dd(x: DD, spatial_pad, value_hi=0.0) -> DD:
+    """Pad spatial dims; entries are ints (symmetric) or (left, right)."""
+    pad = []
+    for p in reversed(spatial_pad):
+        if isinstance(p, tuple):
+            pad.extend([p[0], p[1]])
+        else:
+            pad.extend([p, p])
+    if all(p == 0 for p in pad):
+        return x
+    hi = torch.ops.aten.constant_pad_nd(x.hi, pad, value_hi)
+    lo = torch.ops.aten.constant_pad_nd(x.lo, pad, 0.0)
+    return DD(hi, lo)
+
+
+def _pool_out_size(in_sz, k_eff, s, p, ceil_mode):
+    if ceil_mode:
+        out = -(-(in_sz + 2 * p - k_eff) // s) + 1
+        # The last window must start inside the input or left padding.
+        if (out - 1) * s >= in_sz + p:
+            out -= 1
+        return out
+    return (in_sz + 2 * p - k_eff) // s + 1
+
+
+def _kernel_slice(offsets, dilation, stride, out_sizes):
+    return tuple(
+        slice(o * d, o * d + (n - 1) * s + 1, s)
+        for o, d, s, n in zip(offsets, dilation, stride, out_sizes)
+    )
+
+
+def _convolution_h(func, args, kwargs):
+    x, w, bias = args[0], args[1], args[2]
+    stride, padding, dilation = list(args[3]), list(args[4]), list(args[5])
+    transposed, output_padding, groups = args[6], list(args[7]), args[8]
+    xd = _promote(x, x if isinstance(x, DDTensor) else w)
+    like = x if isinstance(x, DDTensor) else w
+    wd = _promote(w, like)
+    nd = xd.hi.dim() - 2
+    n = xd.hi.size(0)
+    kernel = list(wd.hi.shape[2:])
+    in_spatial = list(xd.hi.shape[2:])
+
+    if not transposed:
+        cout = wd.hi.size(0)
+        cin_g = wd.hi.size(1)
+        cout_g = cout // groups
+        out_sizes = [
+            (in_spatial[i] + 2 * padding[i] - dilation[i] * (kernel[i] - 1) - 1)
+            // stride[i]
+            + 1
+            for i in range(nd)
+        ]
+        xp = _pad_dd(xd, padding)
+        l_out = 1
+        for s in out_sizes:
+            l_out *= s
+        acc = None
+        for offsets in _itertools.product(*[range(k) for k in kernel]):
+            slc = (slice(None), slice(None)) + _kernel_slice(
+                offsets, dilation, stride, out_sizes
+            )
+            xs_hi = xp.hi[slc].reshape(n, groups, cin_g, l_out)
+            xs_lo = xp.lo[slc].reshape(n, groups, cin_g, l_out)
+            w_hi = wd.hi[(slice(None), slice(None)) + offsets]  # (cout, cin_g)
+            w_lo = wd.lo[(slice(None), slice(None)) + offsets]
+            parts = []
+            for g in range(groups):
+                a = DD(
+                    w_hi[g * cout_g : (g + 1) * cout_g],
+                    w_lo[g * cout_g : (g + 1) * cout_g],
+                )
+                bmat = DD(
+                    xs_hi[:, g].transpose(0, 1).reshape(cin_g, n * l_out),
+                    xs_lo[:, g].transpose(0, 1).reshape(cin_g, n * l_out),
+                )
+                parts.append(core.mm(a, bmat))  # (cout_g, n*l_out)
+            contrib = DD(
+                torch.cat([p.hi for p in parts]), torch.cat([p.lo for p in parts])
+            )
+            acc = contrib if acc is None else core.add(acc, contrib)
+        out = DD(
+            acc.hi.reshape(cout, n, *out_sizes).transpose(0, 1).contiguous(),
+            acc.lo.reshape(cout, n, *out_sizes).transpose(0, 1).contiguous(),
+        )
+    else:
+        cin = wd.hi.size(0)
+        cout_g = wd.hi.size(1)
+        cout = cout_g * groups
+        cin_g = cin // groups
+        out_sizes = [
+            (in_spatial[i] - 1) * stride[i]
+            - 2 * padding[i]
+            + dilation[i] * (kernel[i] - 1)
+            + 1
+            + output_padding[i]
+            for i in range(nd)
+        ]
+        full = [
+            (in_spatial[i] - 1) * stride[i]
+            + dilation[i] * (kernel[i] - 1)
+            + 1
+            + output_padding[i]
+            for i in range(nd)
+        ]
+        l_in = 1
+        for s in in_spatial:
+            l_in *= s
+        acc_hi = torch.zeros(cout, n, *full, dtype=torch.float64, device=xd.hi.device)
+        acc_lo = torch.zeros_like(acc_hi)
+        for offsets in _itertools.product(*[range(k) for k in kernel]):
+            parts = []
+            for g in range(groups):
+                wm = DD(
+                    wd.hi[(slice(g * cin_g, (g + 1) * cin_g), slice(None)) + offsets]
+                    .transpose(0, 1)
+                    .contiguous(),
+                    wd.lo[(slice(g * cin_g, (g + 1) * cin_g), slice(None)) + offsets]
+                    .transpose(0, 1)
+                    .contiguous(),
+                )  # (cout_g, cin_g)
+                xg = DD(
+                    xd.hi[:, g * cin_g : (g + 1) * cin_g]
+                    .transpose(0, 1)
+                    .reshape(cin_g, n * l_in),
+                    xd.lo[:, g * cin_g : (g + 1) * cin_g]
+                    .transpose(0, 1)
+                    .reshape(cin_g, n * l_in),
+                )
+                parts.append(core.mm(wm, xg))  # (cout_g, n*l_in)
+            contrib_hi = torch.cat([p.hi for p in parts]).reshape(cout, n, *in_spatial)
+            contrib_lo = torch.cat([p.lo for p in parts]).reshape(cout, n, *in_spatial)
+            slc = (slice(None), slice(None)) + _kernel_slice(
+                offsets, dilation, stride, in_spatial
+            )
+            view = DD(acc_hi[slc], acc_lo[slc])
+            s2 = core.add(view, DD(contrib_hi, contrib_lo))
+            acc_hi[slc] = s2.hi
+            acc_lo[slc] = s2.lo
+        crop = (slice(None), slice(None)) + tuple(
+            slice(padding[i], padding[i] + out_sizes[i]) for i in range(nd)
+        )
+        out = DD(
+            acc_hi[crop].transpose(0, 1).contiguous(),
+            acc_lo[crop].transpose(0, 1).contiguous(),
+        )
+
+    if bias is not None:
+        b = _promote(bias, like)
+        shape = [1, out.hi.size(1)] + [1] * nd
+        out = core.add(out, DD(b.hi.reshape(shape), b.lo.reshape(shape)))
+    return _wrap(out)
+
+
+def _avg_pool_nd(x, kernel, stride, padding, ceil_mode, count_include_pad, divisor):
+    xd = _dd(x)
+    nd = len(kernel)
+    in_spatial = list(xd.hi.shape[2:])
+    out_sizes = [
+        _pool_out_size(in_spatial[i], kernel[i], stride[i], padding[i], ceil_mode)
+        for i in range(nd)
+    ]
+    # Right-extend the padded region so ceil-mode windows have full extent;
+    # the overhang contributes zeros to the sum and never to the divisor.
+    extra = [
+        max(
+            0,
+            (out_sizes[i] - 1) * stride[i]
+            + kernel[i]
+            - (in_spatial[i] + 2 * padding[i]),
+        )
+        for i in range(nd)
+    ]
+    pads = [(padding[i], padding[i] + extra[i]) for i in range(nd)]
+    xp = _pad_dd(xd, pads)
+    acc = None
+    ones = [1] * nd
+    for offsets in _itertools.product(*[range(k) for k in kernel]):
+        slc = (slice(None), slice(None)) + _kernel_slice(offsets, ones, stride, out_sizes)
+        cand = DD(xp.hi[slc], xp.lo[slc])
+        acc = cand if acc is None else core.add(acc, cand)
+    if divisor is not None:
+        den = torch.full_like(acc.hi, float(divisor))
+    elif count_include_pad and all(e == 0 for e in extra):
+        count = 1
+        for k in kernel:
+            count *= k
+        den = torch.full_like(acc.hi, float(count))
+    else:
+        # Exact integer divisor map: count cells inside [-p, in+p) when
+        # padding is included, else inside [0, in).
+        if count_include_pad:
+            region = [in_spatial[i] + 2 * padding[i] for i in range(nd)]
+            ind = torch.ones(1, 1, *region, dtype=torch.float64, device=xd.hi.device)
+            ind = torch.ops.aten.constant_pad_nd(
+                ind, [q for e in reversed(extra) for q in (0, e)], 0.0
+            )
+        else:
+            ind = torch.ones(1, 1, *in_spatial, dtype=torch.float64, device=xd.hi.device)
+            ind = torch.ops.aten.constant_pad_nd(
+                ind,
+                [q for pp in reversed(pads) for q in (pp[0], pp[1])],
+                0.0,
+            )
+        cnt = None
+        for offsets in _itertools.product(*[range(k) for k in kernel]):
+            slc = (slice(None), slice(None)) + _kernel_slice(
+                offsets, ones, stride, out_sizes
+            )
+            cnt = ind[slc] if cnt is None else cnt + ind[slc]
+        den = cnt.expand_as(acc.hi)
+    return _wrap(core.div(acc, DD(den, torch.zeros_like(den))))
+
+
+def _avg_pool2d_h(func, args, kwargs):
+    x = args[0]
+    kernel = list(args[1])
+    stride = list(args[2]) if len(args) > 2 and args[2] else kernel
+    padding = list(args[3]) if len(args) > 3 else [0] * len(kernel)
+    ceil_mode = args[4] if len(args) > 4 else False
+    include = args[5] if len(args) > 5 else True
+    divisor = args[6] if len(args) > 6 else None
+    if len(padding) == 1:
+        padding = padding * len(kernel)
+    if len(stride) == 1:
+        stride = stride * len(kernel)
+    return _avg_pool_nd(x, kernel, stride, padding, ceil_mode, include, divisor)
+
+
+_avg_pool3d_h = _avg_pool2d_h
+
+
+def _max_pool_with_indices(x, kernel, stride, padding, dilation, ceil_mode):
+    xd = _dd(x)
+    nd = len(kernel)
+    in_spatial = list(xd.hi.shape[2:])
+    k_eff = [dilation[i] * (kernel[i] - 1) + 1 for i in range(nd)]
+    out_sizes = [
+        _pool_out_size(in_spatial[i], k_eff[i], stride[i], padding[i], ceil_mode)
+        for i in range(nd)
+    ]
+    extra = [
+        max(
+            0,
+            (out_sizes[i] - 1) * stride[i]
+            + k_eff[i]
+            - (in_spatial[i] + 2 * padding[i]),
+        )
+        for i in range(nd)
+    ]
+    pad_list = []
+    for i in reversed(range(nd)):
+        pad_list.extend([padding[i], padding[i] + extra[i]])
+    xp_hi = torch.ops.aten.constant_pad_nd(xd.hi, pad_list, -torch.inf)
+    xp_lo = torch.ops.aten.constant_pad_nd(xd.lo, pad_list, 0.0)
+    device = xd.hi.device
+    coords = [
+        torch.arange(o, device=device) * s - p
+        for o, s, p in zip(out_sizes, stride, padding)
+    ]
+    acc = None
+    acc_idx = None
+    for offsets in _itertools.product(*[range(k) for k in kernel]):
+        slc = (slice(None), slice(None)) + _kernel_slice(
+            offsets, dilation, stride, out_sizes
+        )
+        cand = DD(xp_hi[slc], xp_lo[slc])
+        flat = None
+        for i in range(nd):
+            pos = coords[i] + offsets[i] * dilation[i]
+            shape = [1] * nd
+            shape[i] = -1
+            pos = pos.reshape(shape)
+            flat = pos if flat is None else flat * in_spatial[i] + pos
+        flat = flat.expand(out_sizes).reshape(1, 1, *out_sizes)
+        if acc is None:
+            acc = cand
+            acc_idx = flat.expand_as(cand.hi).clone()
+        else:
+            take = core.gt(cand, acc)
+            acc = core._where_dd(take, cand, acc)
+            acc_idx = torch.where(take, flat.expand_as(cand.hi), acc_idx)
+    return _wrap(acc), acc_idx
+
+
+def _max_pool2d_with_indices_h(func, args, kwargs):
+    x = args[0]
+    kernel = list(args[1])
+    stride = list(args[2]) if len(args) > 2 and args[2] else kernel
+    padding = list(args[3]) if len(args) > 3 else [0] * len(kernel)
+    dilation = list(args[4]) if len(args) > 4 else [1] * len(kernel)
+    ceil_mode = args[5] if len(args) > 5 else False
+    if len(padding) == 1:
+        padding = padding * len(kernel)
+    if len(dilation) == 1:
+        dilation = dilation * len(kernel)
+    return _max_pool_with_indices(x, kernel, stride, padding, dilation, ceil_mode)
+
+
+_max_pool3d_with_indices_h = _max_pool2d_with_indices_h
+
+
+def _adaptive_bounds(in_size, out_size):
+    return [
+        ((o * in_size) // out_size, -(-((o + 1) * in_size) // out_size))
+        for o in range(out_size)
+    ]
+
+
+def _adaptive_pool(x, output_size, reduce_max):
+    xd = _dd(x)
+    nd = len(output_size)
+    in_spatial = list(xd.hi.shape[2:])
+    output_size = [
+        output_size[i] if output_size[i] is not None else in_spatial[i]
+        for i in range(nd)
+    ]
+    bounds = [_adaptive_bounds(in_spatial[i], output_size[i]) for i in range(nd)]
+    lead = list(xd.hi.shape[:2])
+    out_hi = torch.empty(*lead, *output_size, dtype=torch.float64, device=xd.hi.device)
+    out_lo = torch.empty_like(out_hi)
+    out_idx = torch.empty(*lead, *output_size, dtype=torch.int64, device=xd.hi.device)
+    for cell in _itertools.product(*[range(o) for o in output_size]):
+        slc = (slice(None), slice(None)) + tuple(
+            slice(bounds[i][cell[i]][0], bounds[i][cell[i]][1]) for i in range(nd)
+        )
+        slab = DD(
+            xd.hi[slc].reshape(*lead, -1).contiguous(),
+            xd.lo[slc].reshape(*lead, -1).contiguous(),
+        )
+        pos = (slice(None), slice(None)) + cell
+        if reduce_max:
+            vals = core.amax(slab, dim=2)
+            mask = core.eq(slab, DD(vals.hi.unsqueeze(2), vals.lo.unsqueeze(2)))
+            local = torch.argmax(mask.to(torch.int8), dim=2)
+            # Convert the in-slab offset back to a flat input-plane index.
+            sizes = [bounds[i][cell[i]][1] - bounds[i][cell[i]][0] for i in range(nd)]
+            flat = torch.zeros_like(local)
+            rem = local
+            for i in range(nd):
+                tail = 1
+                for s in sizes[i + 1 :]:
+                    tail *= s
+                coord = rem // tail + bounds[i][cell[i]][0]
+                rem = rem % tail
+                flat = flat * in_spatial[i] + coord
+            out_idx[pos] = flat
+        else:
+            vals = core.mean(slab, dim=2)
+        out_hi[pos] = vals.hi
+        out_lo[pos] = vals.lo
+    if reduce_max:
+        return DDTensor(out_hi, out_lo), out_idx
+    return DDTensor(out_hi, out_lo)
+
+
+def _adaptive_avg_pool2d_h(func, args, kwargs):
+    return _adaptive_pool(args[0], list(args[1]), reduce_max=False)
+
+
+def _adaptive_max_pool2d_h(func, args, kwargs):
+    return _adaptive_pool(args[0], list(args[1]), reduce_max=True)
+
+
+def _fractional_max_pool_h(func, args, kwargs):
+    # Window selection is delegated to the plain kernel on hi (ties on hi
+    # are then resolved by its rule rather than DD-lexicographically); the
+    # selected lo components are gathered by the returned indices.
+    x = args[0]
+    vals_hi, idx = func(x._hi, *args[1:], **kwargs)
+    lo_flat = x._lo.flatten(2)
+    lo_sel = torch.gather(lo_flat, 2, idx.flatten(2)).reshape(vals_hi.shape)
+    return DDTensor(vals_hi, lo_sel), idx
+
+
+_HANDLERS[aten.convolution] = _convolution_h
+_HANDLERS[aten.avg_pool2d] = _avg_pool2d_h
+_HANDLERS[aten.avg_pool3d] = _avg_pool3d_h
+_HANDLERS[aten.max_pool2d_with_indices] = _max_pool2d_with_indices_h
+_HANDLERS[aten.max_pool3d_with_indices] = _max_pool3d_with_indices_h
+_HANDLERS[aten._adaptive_avg_pool2d] = _adaptive_avg_pool2d_h
+_HANDLERS[aten._adaptive_avg_pool3d] = _adaptive_avg_pool2d_h
+_HANDLERS[aten.adaptive_max_pool2d] = _adaptive_max_pool2d_h
+_HANDLERS[aten.adaptive_max_pool3d] = _adaptive_max_pool2d_h
+_HANDLERS[aten.fractional_max_pool2d] = _fractional_max_pool_h
+_HANDLERS[aten.fractional_max_pool3d] = _fractional_max_pool_h
+
+
+def _conv_tbc_h(func, args, kwargs):
+    # conv_tbc input is (T, B, Cin), weight (k, Cin, Cout): route through
+    # the generic convolution after permuting to NCL layout.
+    x, w, bias = args[0], args[1], args[2]
+    pad = args[3] if len(args) > 3 else 0
+    like = x if isinstance(x, DDTensor) else w
+    xd = _promote(x, like)
+    wd = _promote(w, like)
+    x_ncl = DDTensor(
+        xd.hi.permute(1, 2, 0).contiguous(), xd.lo.permute(1, 2, 0).contiguous()
+    )
+    w_oik = DDTensor(
+        wd.hi.permute(2, 1, 0).contiguous(), wd.lo.permute(2, 1, 0).contiguous()
+    )
+    out = _convolution_h(
+        None, (x_ncl, w_oik, bias, [1], [pad], [1], False, [0], 1), {}
+    )
+    return DDTensor(
+        out._hi.permute(2, 0, 1).contiguous(), out._lo.permute(2, 0, 1).contiguous()
+    )
+
+
+_HANDLERS[aten.conv_tbc] = _conv_tbc_h
+
+
+# ------------------------------------------- alpha / rounding completeness
+
+
+def _floor_dd(q: DD) -> DD:
+    f = torch.floor(q.hi)
+    # Only an integral hi can be flipped by lo (|lo| <= ulp(hi)/2 is always
+    # smaller than the distance of a non-integral hi to the boundary).
+    f = torch.where((q.hi == f) & (q.lo < 0), f - 1, f)
+    return DD(f, torch.zeros_like(f))
+
+
+def _ceil_dd(q: DD) -> DD:
+    c = torch.ceil(q.hi)
+    c = torch.where((q.hi == c) & (q.lo > 0), c + 1, c)
+    return DD(c, torch.zeros_like(c))
+
+
+def _trunc_dd(q: DD) -> DD:
+    positive = (q.hi > 0) | ((q.hi == 0) & (q.lo >= 0))
+    return core._where_dd(positive, _floor_dd(q), _ceil_dd(q))
+
+
+def _round_dd(q: DD) -> DD:
+    # Half-even on the true dd value: round(hi) is correct unless the
+    # dd-exact remainder passes +-0.5 strictly (exact ties keep the even
+    # base that torch.round already chose).
+    base = torch.round(q.hi)
+    d = core.sub(q, DD(base, torch.zeros_like(base)))
+    half = DD(torch.full_like(base, 0.5), torch.zeros_like(base))
+    neg_half = DD(torch.full_like(base, -0.5), torch.zeros_like(base))
+    out = base + core.gt(d, half).to(base.dtype) - core.lt(d, neg_half).to(base.dtype)
+    return DD(out, torch.zeros_like(out))
+
+
+def _unary_exact(fn):
+    def handler(func, args, kwargs):
+        return _wrap(fn(_dd(args[0])))
+
+    return handler
+
+
+def _binary_alpha(core_fn, alpha_operand):
+    def handler(func, args, kwargs):
+        like = _find_dd(args[:2])
+        a = _promote(args[0], like)
+        b = _promote(args[1], like)
+        alpha = kwargs.get("alpha", 1)
+        if alpha != 1:
+            scale = torch.full_like(
+                (a if alpha_operand == 0 else b).hi, float(alpha)
+            )
+            if alpha_operand == 0:
+                a = core.mul_d(a, scale)
+            else:
+                b = core.mul_d(b, scale)
+        return _wrap(core_fn(a, b))
+
+    return handler
+
+
+def _div_full_h(func, args, kwargs):
+    like = _find_dd(args[:2])
+    q = core.div(_promote(args[0], like), _promote(args[1], like))
+    mode = kwargs.get("rounding_mode")
+    if mode == "floor":
+        q = _floor_dd(q)
+    elif mode == "trunc":
+        q = _trunc_dd(q)
+    return _wrap(q)
+
+
+_HANDLERS[aten.add] = _binary_alpha(core.add, 1)
+_HANDLERS[aten.sub] = _binary_alpha(core.sub, 1)
+_HANDLERS[aten.rsub] = _binary_alpha(lambda x, y: core.sub(y, x), 0)
+_HANDLERS[aten.div] = _div_full_h
+_HANDLERS[aten.floor_divide] = lambda f, a, k: _div_full_h(f, a, {"rounding_mode": "floor"})
+_HANDLERS[aten.floor] = _unary_exact(_floor_dd)
+_HANDLERS[aten.ceil] = _unary_exact(_ceil_dd)
+_HANDLERS[aten.trunc] = _unary_exact(_trunc_dd)
+_HANDLERS[aten.round] = _unary_exact(_round_dd)
