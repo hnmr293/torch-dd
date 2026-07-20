@@ -275,8 +275,13 @@ def rsqrt(x: DD) -> DD:
     resid = core.add_d(core.neg(core.mul(x, core.mul(y, y))), torch.ones_like(x.hi))
     r = core.add(y, core.mul(y, _half(resid)))
     zero = x.hi == 0
+    # 1/sqrt(+inf) = 0; the Newton residual computes x*y0**2 = inf*0 = nan,
+    # so the limit must be supplied explicitly (negative x already nans
+    # through the sqrt seed).
+    posinf = torch.isinf(x.hi) & (x.hi > 0)
     hi = torch.where(zero, torch.full_like(r.hi, torch.inf), r.hi)
-    lo = torch.where(zero, torch.zeros_like(r.lo), r.lo)
+    hi = torch.where(posinf, torch.zeros_like(hi), hi)
+    lo = torch.where(zero | posinf, torch.zeros_like(r.lo), r.lo)
     return DD(hi, lo)
 
 
@@ -403,7 +408,17 @@ def erfc(x: DD) -> DD:
     core._require_f64(x.hi, x.lo)
     pos = _erfc_pos(core.abs(x))
     two_minus = core.add_d(core.neg(pos), 2.0 * torch.ones_like(x.hi))
-    return _where(x.hi < 0, two_minus, pos)
+    r = _where(x.hi < 0, two_minus, pos)
+    # erfc(+inf) = 0, erfc(-inf) = 2; the tail branch evaluates a continued
+    # fraction that produces nan at an infinite argument, so supply the
+    # limits explicitly.
+    r = _where(torch.isposinf(x.hi), DD(torch.zeros_like(x.hi), torch.zeros_like(x.hi)), r)
+    r = _where(
+        torch.isneginf(x.hi),
+        DD(torch.full_like(x.hi, 2.0), torch.zeros_like(x.hi)),
+        r,
+    )
+    return r
 
 
 def erf(x: DD) -> DD:
@@ -418,7 +433,14 @@ def erf(x: DD) -> DD:
     )
     r = _where(ax.hi <= _ERF_TAYLOR_LIMIT, small, big)
     sgn = torch.sign(x.hi)
-    return DD(r.hi * sgn, r.lo * sgn)
+    out = DD(r.hi * sgn, r.lo * sgn)
+    # erf(+-inf) = +-1; the |x| > 1 branch is 1 - erfc, and erfc's tail
+    # continued fraction is nan at an infinite argument, so set the limits.
+    inf = torch.isinf(x.hi)
+    out = _where(
+        inf, DD(torch.sign(x.hi), torch.zeros_like(x.hi)), out
+    )
+    return out
 
 
 def pow_int(x: DD, n: int) -> DD:

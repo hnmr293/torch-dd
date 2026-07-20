@@ -81,3 +81,75 @@ def test_quadratic_small_root(device):
     dd_val = mpmath.mpf(r.hi.item()) + mpmath.mpf(r.lo.item())
     dd_rel = abs((dd_val - ref) / ref)
     assert dd_rel < 1e-15  # bound: ~2**-104 * 1e16 ~ 5e-16
+
+
+def test_top_binade_cancellation(device):
+    # 境界値: DBL_MAX - (DBL_MAX - delta) with delta = 2**900, far below
+    # half an ulp of DBL_MAX (ulp = 2**971), so float64 rounds DBL_MAX - delta
+    # straight back to DBL_MAX and the outer subtraction collapses to 0. DD
+    # carries the difference exactly, exercising split()'s top-binade fix-up on
+    # operands sitting at the overflow edge.
+    dbl_max = 1.7976931348623157e308
+    delta = 2.0**900
+    big = torch.full((1,), dbl_max, dtype=torch.float64, device=device)
+    d = torch.full((1,), delta, dtype=torch.float64, device=device)
+
+    f64 = big - (big - d)
+    assert (f64 == 0).all()  # wrong: the true value is delta
+
+    # DBL_MAX - delta is exactly (hi = DBL_MAX, lo = -delta) in DD, so
+    # recovering delta is exact.
+    inner = dd.sub(dd.from_tensor(big), dd.from_tensor(d))
+    r = dd.sub(dd.from_tensor(big), inner)
+    assert (r.hi == delta).all() and (r.lo == 0).all()
+
+
+def test_subnormal_boundary_product(device):
+    # 境界値: the test_product_difference cancellation scaled deep into the
+    # subnormal-result band. a = (1 + 2**-27) * 2**-500, b = (1 - 2**-27) *
+    # 2**-500, so a*b = (1 - 2**-54) * 2**-1000 = 2**-1000 - 2**-1054. float64
+    # rounds that product back to 2**-1000 (the low term is well below the
+    # local ulp), and the cancellation against 2**-1000 collapses to 0. Both
+    # operands have 28-bit significands, so the exact product needs 55 bits and
+    # two_prod's error term is nonzero: DD recovers -2**-1054 exactly — a
+    # subnormal, still far above the 2**-1074 floor, represented without loss.
+    a = torch.full((1,), (1.0 + 2.0**-27) * 2.0**-500, dtype=torch.float64, device=device)
+    b = torch.full((1,), (1.0 - 2.0**-27) * 2.0**-500, dtype=torch.float64, device=device)
+    anchor = torch.full((1,), 2.0**-1000, dtype=torch.float64, device=device)
+
+    f64 = a * b - anchor
+    assert (f64 == 0).all()  # wrong: the true value is -2**-1054
+
+    prod = dd.mul(dd.from_tensor(a), dd.from_tensor(b))
+    r = dd.sub(prod, dd.from_tensor(anchor))
+    assert (r.hi == -(2.0**-1054)).all() and (r.lo == 0).all()
+
+
+def test_softmax_neg_inf_masking(device):
+    # 異常系: -inf mask sentinels are the standard attention-masking idiom.
+    # A naive DD subtraction of the row max would compute -inf - finite and
+    # poison both words with NaN; the library's guarded path keeps the masked
+    # entries at an exact zero probability while the unmasked ones stay in full
+    # DD precision. Compared against an independent mpmath softmax.
+    logits = torch.tensor(
+        [[1.0, 2.0, float("-inf"), 0.5]], dtype=torch.float64, device=device
+    )
+    xt = dd.DDTensor(logits, torch.zeros_like(logits))
+    probs = torch.softmax(xt, dim=1)
+
+    with mpmath.workprec(256):
+        exps = [mpmath.exp(mpmath.mpf(v)) for v in
+                (1.0, 2.0, mpmath.mpf("-inf"), 0.5)]  # exp(-inf) = 0
+        total = sum(exps, mpmath.mpf(0))
+        ref = [e / total for e in exps]
+
+    got_hi = probs.hi.reshape(-1).cpu().tolist()
+    got_lo = probs.lo.reshape(-1).cpu().tolist()
+    # Masked slot is exactly zero (no NaN poisoning).
+    assert got_hi[2] == 0.0 and got_lo[2] == 0.0
+    for i, (gh, gl, r) in enumerate(zip(got_hi, got_lo, ref)):
+        v = mpmath.mpf(gh) + mpmath.mpf(gl)
+        if r == 0:
+            assert v == 0
+        else:
+            assert abs((v - r) / r) <= 2.0**-100, i

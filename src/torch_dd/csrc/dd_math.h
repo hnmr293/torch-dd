@@ -97,6 +97,9 @@ DD_HOSTDEV dd2 dd_add_d(const dd2& x, double d) {
 DD_HOSTDEV dd2 dd_mul(const dd2& x, const dd2& y) {
   double p1, p2;
   two_prod(x.hi, y.hi, p1, p2);
+  // A non-finite leading product poisons the error term (inf - inf = nan
+  // inside two_prod's fma); fall back to the IEEE product, mirroring dd_add.
+  if (!isfinite(p1)) return {p1, 0.0};
   p2 = p2 + (x.hi * y.lo + x.lo * y.hi);
   dd2 r;
   quick_two_sum(p1, p2, r.hi, r.lo);
@@ -106,6 +109,7 @@ DD_HOSTDEV dd2 dd_mul(const dd2& x, const dd2& y) {
 DD_HOSTDEV dd2 dd_mul_d(const dd2& x, double d) {
   double p1, p2;
   two_prod(x.hi, d, p1, p2);
+  if (!isfinite(p1)) return {p1, 0.0};
   p2 = p2 + x.lo * d;
   dd2 r;
   quick_two_sum(p1, p2, r.hi, r.lo);
@@ -419,6 +423,10 @@ DD_HOSTDEV dd2 dd_tanh(const dd2& x) {
 DD_HOSTDEV dd2 dd_rsqrt(const dd2& x) {
   if (x.hi == 0.0) {
     return {INFINITY, 0.0};
+  }
+  // 1/sqrt(+inf) = 0; the Newton residual would otherwise form inf*0 = nan.
+  if (isinf(x.hi) && x.hi > 0.0) {
+    return {0.0, 0.0};
   }
   double y0 = 1.0 / sqrt(x.hi);
   dd2 y{y0, 0.0};

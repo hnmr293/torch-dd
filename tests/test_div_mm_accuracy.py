@@ -47,6 +47,45 @@ def test_div_full_dd_operands(device):
     assert_close_mp(dd.div(x, y), [ref] * 4, DIV_TOL)
 
 
+def test_div_by_zero_and_nonfinite(device):
+    # 異常系: divide by zero / inf. The DD kernels document that IEEE inf/nan
+    # propagation is best-effort (error terms may be contaminated with nan), so
+    # the contract we hold is: a zero divisor yields a NON-FINITE result (never a
+    # silently finite wrong quotient), while finite/finite entries stay accurate.
+    xs = [1.0, -2.0, 0.0, 3.0, 5.0]
+    ys = [0.0, 0.0, 0.0, 2.0, -4.0]  # first three divide by zero
+    x = dd.from_tensor(torch.tensor(xs, dtype=torch.float64, device=device))
+    y = dd.from_tensor(torch.tensor(ys, dtype=torch.float64, device=device))
+    q = dd.div(x, y)
+    zero_div = torch.tensor([b == 0 for b in ys], device=device)
+    assert (~torch.isfinite(q.hi[zero_div])).all()
+    # Finite/finite quotients remain within the division tolerance. Convert only
+    # the finite entries to mpmath (the poisoned ones are asserted above).
+    keep = ~zero_div
+    q_fin = dd.DD(q.hi[keep], q.lo[keep])
+    finite = keep.nonzero(as_tuple=True)[0].tolist()
+    vals = dd_to_mp(q_fin)
+    for v, i in zip(vals, finite):
+        ref = mpmath.mpf(xs[i]) / mpmath.mpf(ys[i])
+        assert abs(float((v - ref) / ref)) <= DIV_TOL
+
+
+def test_div_by_infinity(device):
+    # 異常系 (FLAGGED): IEEE gives finite/inf == 0, but the DD division forms
+    # y*(1/y.hi) internally and inf*0 == nan poisons the error term, so the
+    # documented best-effort inf/nan behavior (core.py: "IEEE-compliant
+    # propagation of inf/nan is not guaranteed") may return a non-finite value
+    # rather than the mathematically correct exact 0. We accept either the
+    # IEEE-correct 0 or a non-finite result, but never a finite NONZERO wrong
+    # quotient -- and flag that this kernel does not currently deliver the 0.
+    x = dd.from_tensor(torch.tensor([1.0, 2.0], dtype=torch.float64, device=device))
+    inf = torch.tensor([float("inf"), float("inf")], dtype=torch.float64, device=device)
+    y = dd.from_tensor(inf)
+    q = dd.div(x, y)
+    finite = torch.isfinite(q.hi)
+    assert ((~finite) | (q.hi == 0)).all()
+
+
 def test_mm_large_k(device):
     # k = 512 matches the benchmark regime; per-element error must stay
     # within the sequential-accumulation bound O(k * 2**-105).

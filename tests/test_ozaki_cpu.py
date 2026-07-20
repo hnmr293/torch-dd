@@ -140,3 +140,115 @@ def test_core_mm_routes_on_cpu():
     for c in (c_routed, c_kernel):
         sub = dd.DD(c.hi[:2, :2], c.lo[:2, :2])
         _assert_within(sub, refs, bounds)
+
+
+# ------------------------------------------------------------ boundary values
+
+
+def test_work_threshold_boundary():
+    # 境界値: the CPU router engages iff n*k*m >= _MIN_WORK_CPU (2**26). With
+    # n = m = 64 the work is 4096*k, so k = 16384 hits exactly 2**26 (routes)
+    # and k = 16383 is one step below (refuses). Only should_use is exercised
+    # (no full DD mm), so both branches are cheap.
+    assert ozaki._MIN_WORK_CPU == 1 << 26
+    gen = torch.Generator().manual_seed(126)
+    n = m = 64
+    # k just below the cutoff: work = 64*16383*64 < 2**26 -> refuse.
+    below = _mat(n, 16383, gen, -2, 2)
+    below_b = _mat(16383, m, gen, -2, 2)
+    assert 64 * 16383 * 64 < ozaki._MIN_WORK_CPU
+    assert not ozaki.should_use(below, below_b)
+    # k at the cutoff: work = 64*16384*64 == 2**26 (not < threshold) -> route.
+    at = _mat(n, 16384, gen, -2, 2)
+    at_b = _mat(16384, m, gen, -2, 2)
+    assert 64 * 16384 * 64 == ozaki._MIN_WORK_CPU
+    assert ozaki.should_use(at, at_b)
+
+
+def test_router_respects_enable_flag():
+    # 境界値/正常系: a work-eligible, well-conditioned pair routes only while
+    # the Ozaki paths are enabled; enable(False) must make should_use refuse
+    # (so dd.mm uses the FP64 kernel) without touching the operands.
+    gen = torch.Generator().manual_seed(127)
+    a = _mat(512, 512, gen, -5, 5)
+    b = _mat(512, 512, gen, -5, 5)
+    assert ozaki.should_use(a, b)
+    prev = ozaki.is_enabled()
+    ozaki.enable(False)
+    try:
+        assert not ozaki.should_use(a, b)
+    finally:
+        ozaki.enable(prev)
+    assert ozaki.should_use(a, b)
+
+
+def test_router_nonfinite_falls_back():
+    # 異常系: above the work threshold, a single non-finite entry must make the
+    # router refuse (finiteness sync) so dd.mm falls back to the FP64 kernel,
+    # which propagates inf/nan and stays finite on the clean rows.
+    gen = torch.Generator().manual_seed(128)
+    a = _mat(512, 512, gen, -5, 5)
+    b = _mat(512, 512, gen, -5, 5)
+    assert ozaki.should_use(a, b)
+    a.hi[0, 0] = float("nan")
+    assert not ozaki.should_use(a, b)
+    c = dd.mm(a, b)  # routed to the FP64 kernel
+    assert (~torch.isfinite(c.hi[0])).any()
+    assert torch.isfinite(c.hi[1:]).all()
+
+
+def test_k_equals_one_direct():
+    # 境界値: k = 1 is the smallest inner dimension. _f64_params gives beta = 26,
+    # p = ceil(126/26) = 5; the single-term product must be reproduced within
+    # the contract (here exactly, since each entry is one exact DD product).
+    gen = torch.Generator().manual_seed(129)
+    a = _mat(6, 1, gen, -8, 8)
+    b = _mat(1, 5, gen, -8, 8)
+    c = ozaki.mm(a, b)
+    assert c.hi.shape == (6, 5)
+    refs, bounds = _refs_bounds(a, b, 6, 1, 5)
+    _assert_within(c, refs, bounds)
+
+
+def test_k_not_multiple_of_eight_and_narrow_dims():
+    # 境界値: the CPU path has no _int_mm padding constraints, but small n/m and
+    # arbitrary k (not a multiple of 8) must still be handled exactly by the
+    # slice construction. k = 1 already covered; here mix odd k with 1-wide dims.
+    gen = torch.Generator().manual_seed(130)
+    for n, k, m in [(1, 3, 1), (2, 7, 3), (1, 17, 4), (5, 33, 1)]:
+        a = _mat(n, k, gen, -2, 2)
+        b = _mat(k, m, gen, -2, 2)
+        c = ozaki.mm(a, b)
+        assert c.hi.shape == (n, m)
+        refs, bounds = _refs_bounds(a, b, n, k, m)
+        _assert_within(c, refs, bounds)
+
+
+def test_zero_column_stays_zero():
+    # 境界値: a fully-zero output column (all of B's column is zero) must be an
+    # exact DD zero, complementing the zero-row / large-k case above.
+    gen = torch.Generator().manual_seed(131)
+    a = _mat(6, 64, gen, -5, 5)
+    b = _mat(64, 6, gen, -5, 5)
+    b.hi[:, 4].zero_()
+    b.lo[:, 4].zero_()
+    c = ozaki.mm(a, b)
+    assert (c.hi[:, 4] == 0).all() and (c.lo[:, 4] == 0).all()
+    refs, bounds = _refs_bounds(a, b, 6, 64, 6)
+    _assert_within(c, refs, bounds)
+
+
+def test_large_k_slice_width_boundary():
+    # 境界値: _f64_params sets beta = (53 - bit_length(k-1)) // 2, so beta drops
+    # as k grows. At k = 4096, bit_length(4095) = 12 -> beta = 20; the exact
+    # DGEMM slices must still reproduce the product within the contract. This
+    # pins the k-dependent slice width used by the CPU engine.
+    gen = torch.Generator().manual_seed(132)
+    k = 4096
+    a = _mat(3, k, gen, -5, 5)
+    b = _mat(k, 3, gen, -5, 5)
+    beta, p = ozaki._f64_params(k)
+    assert beta == 20 and p == -(-126 // beta)
+    c = ozaki.mm(a, b)
+    refs, bounds = _refs_bounds(a, b, 3, k, 3)
+    _assert_within(c, refs, bounds)

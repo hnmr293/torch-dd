@@ -160,8 +160,16 @@ def mul(x: DD, y: DD) -> DD:
     if _use_native(x.hi, y.hi):
         return DD(*torch.ops.torch_dd.mul_dd(*_bc2(x, y)))
     p_hi, p_lo = two_prod(x.hi, y.hi)
+    # A non-finite leading product poisons the error term (inf - inf = nan
+    # inside two_prod's fma), so fall back to the IEEE double product with a
+    # zero error word — mirroring the guard in add/add_d.
+    special = ~torch.isfinite(p_hi)
     p_lo = p_lo + (x.hi * y.lo + x.lo * y.hi)
-    return DD(*quick_two_sum(p_hi, p_lo))
+    hi, lo = quick_two_sum(p_hi, p_lo)
+    return DD(
+        torch.where(special, p_hi, hi),
+        torch.where(special, torch.zeros_like(lo), lo),
+    )
 
 
 def mul_d(x: DD, d: Tensor) -> DD:
@@ -170,8 +178,13 @@ def mul_d(x: DD, d: Tensor) -> DD:
     if _use_native(x.hi, d):
         return DD(*torch.ops.torch_dd.mul_dd_d(*_bc_d(x, d)))
     p_hi, p_lo = two_prod(x.hi, d)
+    special = ~torch.isfinite(p_hi)
     p_lo = p_lo + x.lo * d
-    return DD(*quick_two_sum(p_hi, p_lo))
+    hi, lo = quick_two_sum(p_hi, p_lo)
+    return DD(
+        torch.where(special, p_hi, hi),
+        torch.where(special, torch.zeros_like(lo), lo),
+    )
 
 
 def div(x: DD, y: DD) -> DD:

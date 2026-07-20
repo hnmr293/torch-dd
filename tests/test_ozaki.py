@@ -194,3 +194,76 @@ def test_nonfinite_falls_back_to_kernel():
     c = dd.mm(a, b)
     assert torch.isinf(c.hi[0]).any() or torch.isnan(c.hi[0]).any()
     assert torch.isfinite(c.hi[1:]).all()
+
+
+# ------------------------------------------------------------ boundary values
+
+
+def test_work_threshold_boundary():
+    # 境界値: the CUDA router engages iff n*k*m >= _MIN_WORK_CUDA (2**24). With
+    # n = m = 256 the work is 65536*k, so k = 256 hits exactly 2**24 (routes)
+    # and k = 255 is one step below (refuses). Only should_use is exercised.
+    assert ozaki._MIN_WORK_CUDA == 1 << 24
+    gen = torch.Generator().manual_seed(140)
+    n = m = 256
+    below_a = _rand_mat(n, 255, gen, -2, 2)
+    below_b = _rand_mat(255, m, gen, -2, 2)
+    assert 256 * 255 * 256 < ozaki._MIN_WORK_CUDA
+    assert not ozaki.should_use(below_a, below_b)
+    at_a = _rand_mat(n, 256, gen, -2, 2)
+    at_b = _rand_mat(256, m, gen, -2, 2)
+    assert 256 * 256 * 256 == ozaki._MIN_WORK_CUDA
+    assert ozaki.should_use(at_a, at_b)
+
+
+def test_k_exceeds_int32_limit_rejected():
+    # 境界値/異常系: k > _MAX_K breaks the int32 accumulation exactness. The
+    # router must refuse (short-circuit, before the contract sync) and the
+    # direct API must raise, even though the operands are otherwise clean.
+    assert ozaki._MAX_K == (1 << 31) >> 12
+    k = ozaki._MAX_K + 1
+    one = torch.ones(1, k, dtype=torch.float64, device="cuda")
+    a = dd.from_tensor(one)
+    b = dd.from_tensor(one.t().contiguous())
+    assert not ozaki.should_use(a, b)
+    with pytest.raises(ValueError):
+        ozaki.mm(a, b)
+
+
+def test_router_respects_enable_flag():
+    # 境界値/正常系: a work-eligible, well-conditioned pair routes only while
+    # the Ozaki paths are enabled; enable(False) makes should_use refuse.
+    gen = torch.Generator().manual_seed(141)
+    a = _rand_mat(256, 512, gen, -5, 5)
+    b = _rand_mat(512, 256, gen, -5, 5)
+    assert ozaki.should_use(a, b)
+    prev = ozaki.is_enabled()
+    ozaki.enable(False)
+    try:
+        assert not ozaki.should_use(a, b)
+    finally:
+        ozaki.enable(prev)
+    assert ozaki.should_use(a, b)
+
+
+def test_padding_at_int_mm_minimums():
+    # 境界値: _int_mm needs n, m > 16 and k a positive multiple of 8; the engine
+    # pads to n_p = max(n, 32), m_p = max(m, 32), k_p = max(ceil(k/8)*8, 32).
+    # Since _MIN_DIM (32) is the floor, all of n, m, k get lifted to >= 32 here.
+    # Cover k = 1, 8 (already a multiple), 9 (non-multiple), 40 (> floor), and
+    # n/m at 16 (strict minimum), 17, 32 (pad floor). Padding is exact zeros, so
+    # accuracy must hold at the contract.
+    assert ozaki._MIN_DIM == 32
+    gen = torch.Generator().manual_seed(142)
+    for n, k, m in [
+        (16, 8, 16),   # n, m at the strict _int_mm minimum; k an exact multiple
+        (17, 1, 17),   # k = 1 (smallest inner dim), narrow rows
+        (16, 9, 32),   # k = 9 not a multiple of 8; n at minimum, m at pad floor
+        (32, 40, 16),  # k = 40 (5*8) above the floor; n at pad floor, m at min
+    ]:
+        a = _rand_mat(n, k, gen, -2, 2)
+        b = _rand_mat(k, m, gen, -2, 2)
+        c = ozaki.mm(a, b)
+        assert c.hi.shape == (n, m)
+        refs, bounds = _mm_refs_and_bounds(a, b, n, k, m)
+        _assert_mm_within(c, refs, bounds)

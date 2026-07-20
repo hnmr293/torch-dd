@@ -1908,6 +1908,16 @@ def _logsumexp_lastdim(x: DD) -> DD:
     return DD(lse.hi.squeeze(-1), lse.lo.squeeze(-1))
 
 
+def _safe_softmax_dd(x: DD, dim: int) -> DD:
+    """softmax that zeros any row that is entirely -inf (fully masked),
+    matching ATen's _safe_softmax / math-backend attention semantics.
+    A plain softmax leaves such rows as nan (exp(-inf - -inf) = nan)."""
+    sm = mathfn.softmax(x, dim)
+    fully_masked = (torch.isinf(x.hi) & (x.hi < 0)).all(dim=dim, keepdim=True)
+    zero = DD(torch.zeros_like(sm.hi), torch.zeros_like(sm.lo))
+    return core._where_dd(fully_masked.expand_as(sm.hi), zero, sm)
+
+
 def _sdpa_math(q, k, v, attn_mask, dropout_p, is_causal, scale, like):
     import math as _math
 
@@ -1932,9 +1942,9 @@ def _sdpa_math(q, k, v, attn_mask, dropout_p, is_causal, scale, like):
         else:
             scores = core.add(scores, _promote(attn_mask, like))
     dim = scores.hi.dim() - 1
-    attn = mathfn.softmax(scores, dim)
-    # Rows that are entirely masked produce nan through softmax; keep torch
-    # math-backend semantics (safe_softmax zeroes them when used).
+    # torch's math/flash attention zeroes fully-masked rows (safe_softmax);
+    # a plain softmax would leave them nan.
+    attn = _safe_softmax_dd(scores, dim)
     lse = _logsumexp_lastdim(scores)
     if dropout_p and dropout_p > 0:
         keep = torch.rand_like(attn.hi) >= dropout_p
@@ -1981,10 +1991,7 @@ def _sdpa_efficient_h(func, args, kwargs):
 
 def _safe_softmax_h(func, args, kwargs):
     x, dim = args[0], args[1]
-    sm = mathfn.softmax(_dd(x), dim)
-    fully_masked = (torch.isinf(x._hi) & (x._hi < 0)).all(dim=dim, keepdim=True)
-    zero = DD(torch.zeros_like(sm.hi), torch.zeros_like(sm.lo))
-    return _wrap(core._where_dd(fully_masked.expand_as(sm.hi), zero, sm))
+    return _wrap(_safe_softmax_dd(_dd(x), dim))
 
 
 def _embedding_bag_h(func, args, kwargs):
