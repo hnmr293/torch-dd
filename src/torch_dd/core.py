@@ -426,7 +426,14 @@ def mm(x: DD, y: DD) -> DD:
         from . import ozaki
 
         if ozaki.should_use(x, y):
-            return ozaki.mm(x, y)
+            try:
+                return ozaki.mm(x, y)
+            except RuntimeError:
+                # The INT8 engine can hit a hardware/cuBLAS shape limit that
+                # slips past should_use (e.g. torch._int_mm rejecting a row
+                # count); fall through to the always-correct FP64 kernel. The
+                # cuBLAS status error is recoverable, so the context is intact.
+                pass
     if _use_native(x.hi, y.hi):
         return DD(
             *torch.ops.torch_dd.mm_dd(

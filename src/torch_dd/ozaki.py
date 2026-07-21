@@ -157,7 +157,11 @@ def _mm_cuda(core, x, y):
             "use dd.mm, which falls back to the FP64 kernel"
         )
 
-    n_p = max(n, _MIN_DIM)
+    # torch._int_mm dispatches cuBLASLt's int8 IMMA kernel, which requires the
+    # first operand's row count (n) to be a multiple of 32 (PyTorch only guards
+    # n > 16, so an odd multiple of 16 such as 272 reaches cuBLAS and fails with
+    # CUBLAS_STATUS_NOT_SUPPORTED). Pad the rows up to a multiple of 32.
+    n_p = -(-n // 32) * 32
     m_p = max(m, _MIN_DIM)
     k_p = max(-(-k // 8) * 8, _MIN_DIM)
     a = _pad(core, x, n_p, k_p)

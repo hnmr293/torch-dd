@@ -184,6 +184,46 @@ def test_core_mm_routes_and_falls_back():
         _assert_mm_within(sub, refs, bounds)
 
 
+def test_row_count_not_multiple_of_32():
+    # n = 272 = 16*17 is not a multiple of 32. torch._int_mm rejects that row
+    # count on this hardware (cuBLASLt int8 IMMA needs the n dimension
+    # 32-aligned), so the INT8 engine must pad the rows up to a multiple of 32
+    # and slice the result back. This is the shape an MLP layer produced in
+    # examples/train_mnist.py.
+    gen = torch.Generator().manual_seed(160)
+    a = _rand_mat(272, 784, gen, -3, 3)
+    b = _rand_mat(784, 128, gen, -3, 3)
+    c = ozaki.mm(a, b)
+    assert c.hi.shape == (272, 128)
+    a_sub = dd.DD(a.hi[:3], a.lo[:3])
+    b_sub = dd.DD(b.hi[:, :3].contiguous(), b.lo[:, :3].contiguous())
+    refs, bounds = _mm_refs_and_bounds(a_sub, b_sub, 3, 784, 3)
+    _assert_mm_within(dd.DD(c.hi[:3, :3], c.lo[:3, :3]), refs, bounds)
+
+
+def test_core_mm_falls_back_on_int_mm_runtime_error(monkeypatch):
+    # A RuntimeError from the INT8 engine (e.g. an unexpected cuBLAS shape the
+    # hardware rejects) must be caught by core.mm, which then transparently
+    # uses the FP64 kernel rather than propagating the error.
+    from torch_dd import core
+    from torch_dd import ozaki as ozaki_mod
+
+    gen = torch.Generator().manual_seed(161)
+    a = _rand_mat(256, 512, gen, -5, 5)
+    b = _rand_mat(512, 256, gen, -5, 5)
+    assert ozaki_mod.should_use(a, b)
+
+    def boom(x, y):
+        raise RuntimeError("simulated CUBLAS_STATUS_NOT_SUPPORTED")
+
+    monkeypatch.setattr(ozaki_mod, "mm", boom)
+    c = core.mm(a, b)  # must not raise
+    a_sub = dd.DD(a.hi[:2], a.lo[:2])
+    b_sub = dd.DD(b.hi[:, :2].contiguous(), b.lo[:, :2].contiguous())
+    refs, bounds = _mm_refs_and_bounds(a_sub, b_sub, 2, 512, 2)
+    _assert_mm_within(dd.DD(c.hi[:2, :2], c.lo[:2, :2]), refs, bounds)
+
+
 def test_nonfinite_falls_back_to_kernel():
     # Above the routing threshold, so the finiteness check is what forces
     # the fallback to the FP64 kernel.
