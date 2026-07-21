@@ -12,8 +12,8 @@ import pytest
 import torch
 import torch._inductor.config as inductor_config
 
-import torch_dd as dd
-from torch_dd import DD, DDTensor, native
+from torch_dd import DDTensor, core, native
+from torch_dd.core import _DD
 
 from helpers import rand_dd
 
@@ -82,7 +82,7 @@ def test_compile_add_bitequal(device):
     x, y = _make(device, 60)
 
     def fn(xh, xl, yh, yl):
-        r = dd.add(DD(xh, xl), DD(yh, yl))
+        r = core.add(_DD(xh, xl), _DD(yh, yl))
         return r.hi, r.lo
 
     _assert_compiled_bitequal(fn, x, y)
@@ -93,7 +93,7 @@ def test_compile_mul_bitequal(device):
     x, y = _make(device, 61)
 
     def fn(xh, xl, yh, yl):
-        r = dd.mul(DD(xh, xl), DD(yh, yl))
+        r = core.mul(_DD(xh, xl), _DD(yh, yl))
         return r.hi, r.lo
 
     _assert_compiled_bitequal(fn, x, y)
@@ -104,7 +104,7 @@ def test_compile_div_bitequal(device):
     x, y = _make(device, 62)
 
     def fn(xh, xl, yh, yl):
-        r = dd.div(DD(xh, xl), DD(yh, yl))
+        r = core.div(_DD(xh, xl), _DD(yh, yl))
         return r.hi, r.lo
 
     _assert_compiled_bitequal(fn, x, y)
@@ -122,9 +122,9 @@ def test_compile_sub_neg_abs_bitequal(device):
     x, y = _make(device, 64)
 
     def fn(xh, xl, yh, yl):
-        s = dd.sub(DD(xh, xl), DD(yh, yl))
-        n = dd.neg(DD(xh, xl))
-        a = dd.abs(DD(yh, yl))
+        s = core.sub(_DD(xh, xl), _DD(yh, yl))
+        n = core.neg(_DD(xh, xl))
+        a = core.abs(_DD(yh, yl))
         return s.hi, s.lo, n.hi, n.lo, a.hi, a.lo
 
     _assert_compiled_bitequal(fn, x, y)
@@ -136,8 +136,8 @@ def test_compile_scalar_variants_bitequal(device):
     x, y = _make(device, 65)
 
     def fn(xh, xl, yh, yl):
-        a = dd.add_d(DD(xh, xl), yh)
-        m = dd.mul_d(DD(xh, xl), yh)
+        a = core.add_d(_DD(xh, xl), yh)
+        m = core.mul_d(_DD(xh, xl), yh)
         return a.hi, a.lo, m.hi, m.lo
 
     _assert_compiled_bitequal(fn, x, y)
@@ -164,7 +164,7 @@ def _special_operands(device):
         device=device,
     )
     bl = torch.zeros_like(bh)
-    return DD(ah, al), DD(bh, bl)
+    return _DD(ah, al), _DD(bh, bl)
 
 
 def _boundary_operands(device):
@@ -191,7 +191,7 @@ def _boundary_operands(device):
         device=device,
     )
     bl = bh * 2.0**-55
-    return DD(ah, al), DD(bh, bl)
+    return _DD(ah, al), _DD(bh, bl)
 
 
 def test_compile_special_values_bitequal(device):
@@ -200,10 +200,10 @@ def test_compile_special_values_bitequal(device):
     x, y = _special_operands(device)
 
     def fn(xh, xl, yh, yl):
-        a = dd.add(DD(xh, xl), DD(yh, yl))
-        s = dd.sub(DD(xh, xl), DD(yh, yl))
-        m = dd.mul(DD(xh, xl), DD(yh, yl))
-        d = dd.div(DD(xh, xl), DD(yh, yl))
+        a = core.add(_DD(xh, xl), _DD(yh, yl))
+        s = core.sub(_DD(xh, xl), _DD(yh, yl))
+        m = core.mul(_DD(xh, xl), _DD(yh, yl))
+        d = core.div(_DD(xh, xl), _DD(yh, yl))
         return a.hi, a.lo, s.hi, s.lo, m.hi, m.lo, d.hi, d.lo
 
     _assert_compiled_bitequal(fn, x, y)
@@ -217,9 +217,9 @@ def test_compile_boundary_values_bitequal(device):
     x, y = _boundary_operands(device)
 
     def fn(xh, xl, yh, yl):
-        m = dd.mul(DD(xh, xl), DD(yh, yl))
-        d = dd.div(DD(xh, xl), DD(yh, yl))
-        md = dd.mul_d(DD(xh, xl), yh)
+        m = core.mul(_DD(xh, xl), _DD(yh, yl))
+        d = core.div(_DD(xh, xl), _DD(yh, yl))
+        md = core.mul_d(_DD(xh, xl), yh)
         return m.hi, m.lo, d.hi, d.lo, md.hi, md.lo
 
     _assert_compiled_bitequal(fn, x, y)

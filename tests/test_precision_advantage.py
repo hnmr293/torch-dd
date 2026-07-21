@@ -8,7 +8,7 @@ DD result matches the mathematically exact value within DD accuracy.
 import mpmath
 import torch
 
-import torch_dd as dd
+from torch_dd import DDTensor, core, ddtensor
 
 
 def test_cancellation(device):
@@ -19,8 +19,8 @@ def test_cancellation(device):
     f64 = (one + tiny) - one
     assert (f64 == 0).all()  # wrong: the true value is 2**-60
 
-    x = dd.add_d(dd.from_tensor(one), tiny)
-    r = dd.sub(x, dd.from_tensor(one))
+    x = core.add_d(core.from_tensor(one), tiny)
+    r = core.sub(x, core.from_tensor(one))
     assert (r.hi == 2.0**-60).all() and (r.lo == 0).all()
 
 
@@ -42,7 +42,7 @@ def test_sum(device):
         f64 += v
     assert f64 == 0.0  # wrong: the true sum is 1000
 
-    r = dd.sum(dd.from_tensor(values))
+    r = core.sum(core.from_tensor(values))
     # 1e16 + k is exactly representable in DD, so the result is exact.
     assert r.hi.item() == float(n_ones) and r.lo.item() == 0.0
 
@@ -56,7 +56,9 @@ def test_product_difference(device):
     f64 = a * b - one
     assert (f64 == 0).all()  # wrong: the true value is -2**-54
 
-    r = dd.sub(dd.mul(dd.from_tensor(a), dd.from_tensor(b)), dd.from_tensor(one))
+    r = core.sub(
+        core.mul(core.from_tensor(a), core.from_tensor(b)), core.from_tensor(one)
+    )
     assert (r.hi == -(2.0**-54)).all() and (r.lo == 0).all()
 
 
@@ -76,7 +78,7 @@ def test_quadratic_small_root(device):
     assert f64_rel > 1e-3  # essentially no correct digits
 
     # Same formula written with DDTensor operators, like builtin arithmetic.
-    x = dd.ddtensor(bt)
+    x = ddtensor(bt)
     r = (-x + torch.sqrt(x * x - 4.0 * c)) / 2.0
     dd_val = mpmath.mpf(r.hi.item()) + mpmath.mpf(r.lo.item())
     dd_rel = abs((dd_val - ref) / ref)
@@ -99,8 +101,8 @@ def test_top_binade_cancellation(device):
 
     # DBL_MAX - delta is exactly (hi = DBL_MAX, lo = -delta) in DD, so
     # recovering delta is exact.
-    inner = dd.sub(dd.from_tensor(big), dd.from_tensor(d))
-    r = dd.sub(dd.from_tensor(big), inner)
+    inner = core.sub(core.from_tensor(big), core.from_tensor(d))
+    r = core.sub(core.from_tensor(big), inner)
     assert (r.hi == delta).all() and (r.lo == 0).all()
 
 
@@ -124,8 +126,8 @@ def test_subnormal_boundary_product(device):
     f64 = a * b - anchor
     assert (f64 == 0).all()  # wrong: the true value is -2**-1054
 
-    prod = dd.mul(dd.from_tensor(a), dd.from_tensor(b))
-    r = dd.sub(prod, dd.from_tensor(anchor))
+    prod = core.mul(core.from_tensor(a), core.from_tensor(b))
+    r = core.sub(prod, core.from_tensor(anchor))
     assert (r.hi == -(2.0**-1054)).all() and (r.lo == 0).all()
 
 
@@ -138,7 +140,7 @@ def test_softmax_neg_inf_masking(device):
     logits = torch.tensor(
         [[1.0, 2.0, float("-inf"), 0.5]], dtype=torch.float64, device=device
     )
-    xt = dd.DDTensor(logits, torch.zeros_like(logits))
+    xt = DDTensor(logits, torch.zeros_like(logits))
     probs = torch.softmax(xt, dim=1)
 
     with mpmath.workprec(256):

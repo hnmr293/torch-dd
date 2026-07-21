@@ -13,7 +13,6 @@ import pytest
 import torch
 import torch.nn.functional as F
 
-import torch_dd as dd
 from torch_dd import DDTensor
 
 from helpers import dd_to_mp

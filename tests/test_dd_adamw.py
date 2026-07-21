@@ -1,4 +1,5 @@
-"""Tests for the double-double AdamW optimizer in examples/dd_adamw.py.
+"""Tests for the double-double AdamW optimizers in examples/ (both the
+DDTensor-based dd_adamw and the functional dd_adamw_native).
 
 Two guarantees: the DD update reproduces the exact AdamW formula (checked
 against an mpmath reference far below float64 resolution), and the optimizer
@@ -12,13 +13,18 @@ import mpmath
 import pytest
 import torch
 
-import torch_dd as dd
 from torch_dd import DDTensor
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "examples"))
 from dd_adamw import DDAdamW  # noqa: E402
+from dd_adamw_native import DDAdamW as DDAdamWNative  # noqa: E402
 
 mpmath.mp.prec = 200
+
+
+@pytest.fixture(params=[DDAdamW, DDAdamWNative], ids=["ddtensor", "native"])
+def optim_cls(request):
+    return request.param
 
 
 def _mpf_adamw_reference(theta0, grads, lr, b1, b2, eps, wd):
@@ -39,7 +45,7 @@ def _mpf_adamw_reference(theta0, grads, lr, b1, b2, eps, wd):
     return th
 
 
-def test_ddadamw_matches_mpmath(device):
+def test_ddadamw_matches_mpmath(device, optim_cls):
     lr, b1, b2, eps, wd = 0.01, 0.9, 0.999, 1e-8, 0.01
     theta0 = 0.5
     grads = [0.3, -0.2, 0.1, 0.4, -0.5, 0.25, -0.15, 0.05, -0.35, 0.12]
@@ -48,7 +54,7 @@ def test_ddadamw_matches_mpmath(device):
         torch.zeros(1, dtype=torch.float64, device=device),
         requires_grad=True,
     )
-    opt = DDAdamW([p], lr=lr, betas=(b1, b2), eps=eps, weight_decay=wd)
+    opt = optim_cls([p], lr=lr, betas=(b1, b2), eps=eps, weight_decay=wd)
     for g in grads:
         p.grad = DDTensor(
             torch.full((1,), g, dtype=torch.float64, device=device),
@@ -60,7 +66,7 @@ def test_ddadamw_matches_mpmath(device):
     assert abs(float((got - ref) / ref)) <= 2.0**-90
 
 
-def test_ddadamw_beats_float64_drift(device):
+def test_ddadamw_beats_float64_drift(device, optim_cls):
     # A tiny (1 - beta) mixes a large running mean with a tiny increment every
     # step; in float64 the increment is lost to rounding, in DD it is kept.
     # After many steps the DD state stays exact where a plain f64 update drifts.
@@ -71,7 +77,7 @@ def test_ddadamw_beats_float64_drift(device):
         torch.zeros(1, dtype=torch.float64, device=device),
         requires_grad=True,
     )
-    opt = DDAdamW([p], lr=lr, betas=(b1, b2), eps=eps, weight_decay=wd)
+    opt = optim_cls([p], lr=lr, betas=(b1, b2), eps=eps, weight_decay=wd)
     for g in grads:
         p.grad = DDTensor(
             torch.full((1,), g, dtype=torch.float64, device=device),
@@ -85,14 +91,14 @@ def test_ddadamw_beats_float64_drift(device):
     assert abs(float((m_val - ref_m) / ref_m)) <= 2.0**-95
 
 
-def test_ddadamw_minimizes_quadratic(device):
+def test_ddadamw_minimizes_quadratic(device, optim_cls):
     # Recover a target vector by minimizing 0.5 * ||x - target||^2.
     torch.manual_seed(0)
     target = torch.randn(16, dtype=torch.float64, device=device)
     hi = torch.zeros(16, dtype=torch.float64, device=device)
     x = DDTensor(hi.clone(), torch.zeros_like(hi), requires_grad=True)
     tgt = DDTensor(target, torch.zeros_like(target))
-    opt = DDAdamW([x], lr=0.1, weight_decay=0.0)
+    opt = optim_cls([x], lr=0.1, weight_decay=0.0)
     for _ in range(400):
         opt.zero_grad()
         diff = x - tgt

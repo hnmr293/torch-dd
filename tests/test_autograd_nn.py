@@ -22,8 +22,7 @@ import pytest
 import torch
 import torch.nn.functional as F
 
-import torch_dd as dd
-from torch_dd import DDTensor
+from torch_dd import DDTensor, core
 
 from helpers import dd_to_mp
 
@@ -175,7 +174,7 @@ def test_activation_gradient(device, name):
         assert (grad.hi - ref).abs().max().item() <= 1e-12
     if name not in _SKIP_IDEAL:
         # precision: full DD gradient matches the mpmath analytic derivative.
-        vals = dd_to_mp(dd.DD(grad.hi, grad.lo))
+        vals = dd_to_mp(core._DD(grad.hi, grad.lo))
         for v, gv in zip(_INTERIOR, vals):
             ref_d = deriv(mpmath.mpf(v))
             if ref_d == 0:
@@ -229,7 +228,7 @@ def test_reused_leaf_accumulates(device):
     # relu(x) + sigmoid(x): the leaf gradient accumulates both branches.
     x = _leaf(_INTERIOR, device)
     (F.relu(x) + torch.sigmoid(x)).sum().backward()
-    vals = dd_to_mp(dd.DD(x.grad.hi, x.grad.lo))
+    vals = dd_to_mp(core._DD(x.grad.hi, x.grad.lo))
     for v, gv in zip(_INTERIOR, vals):
         vm = mpmath.mpf(v)
         ref = (mpmath.mpf(1) if v > 0 else mpmath.mpf(0)) + _sig(vm) * (1 - _sig(vm))
@@ -269,7 +268,7 @@ def test_softmax_family_gradient(device, fn_name):
     # Precision: analytic Jacobian-vector product in mpmath.
     xm = [[mpmath.mpf(float(hi[i, j])) for j in range(5)] for i in range(4)]
     um = [[mpmath.mpf(float(up[i, j])) for j in range(5)] for i in range(4)]
-    gm = dd_to_mp(dd.DD(x.grad.hi, x.grad.lo))
+    gm = dd_to_mp(core._DD(x.grad.hi, x.grad.lo))
     for i in range(4):
         m = max(xm[i])
         es = [mpmath.exp(v - m) for v in xm[i]]
@@ -303,7 +302,7 @@ def test_glu_gradient(device):
     assert isinstance(x.grad, DDTensor)
     # Precision on the two halves: glu(a,b)=a*sig(b), grad_a=sig(b),
     # grad_b=a*sig(b)*(1-sig(b)) (upstream is 1).
-    gm = dd_to_mp(dd.DD(x.grad.hi, x.grad.lo))
+    gm = dd_to_mp(core._DD(x.grad.hi, x.grad.lo))
     for i in range(3):
         for j in range(4):
             a = mpmath.mpf(float(hi[i, j]))

@@ -13,8 +13,7 @@ import pytest
 import torch
 import torch.nn.functional as F
 
-import torch_dd as dd
-from torch_dd import DDTensor
+from torch_dd import DDTensor, core
 
 from helpers import dd_to_mp
 
@@ -45,7 +44,7 @@ def _fidelity(dd_grad, plain_grad, tol=1e-11):
 
 
 def _mp(t):
-    return dd_to_mp(dd.DD(t.hi, t.lo))
+    return dd_to_mp(core._DD(t.hi, t.lo))
 
 
 # ---------------------------------------------------------------- losses

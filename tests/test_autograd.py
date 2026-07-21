@@ -12,8 +12,7 @@ import mpmath
 import pytest
 import torch
 
-import torch_dd as dd
-from torch_dd import DDTensor
+from torch_dd import DDTensor, core
 
 from helpers import dd_to_mp
 
@@ -31,14 +30,14 @@ def _leaf(n, seed, device, lo, hi):
     gen = torch.Generator().manual_seed(seed)
     u = torch.rand(n, generator=gen, dtype=torch.float64) * (hi - lo) + lo
     tail = u * (torch.rand(n, generator=gen, dtype=torch.float64) - 0.5) * 2.0**-52
-    pair = dd.from_hilo(u.to(device), tail.to(device))
+    pair = core.from_hilo(u.to(device), tail.to(device))
     return DDTensor(pair.hi, pair.lo, requires_grad=True)
 
 
 def _assert_grad(grad, refs, tol):
     __tracebackhide__ = True
     assert isinstance(grad, DDTensor)
-    vals = dd_to_mp(dd.DD(grad.hi, grad.lo))
+    vals = dd_to_mp(core._DD(grad.hi, grad.lo))
     for v, r in zip(vals, refs):
         if r == 0:
             assert v == 0
@@ -70,7 +69,7 @@ def test_unary_gradient(device, name):
     fn, deriv, (lo, hi), tol = _UNARY[name]
     x = _leaf(64, hash(name) % 1000, device, lo, hi)
     fn(x).sum().backward()
-    refs = [deriv(v) for v in dd_to_mp(dd.DD(x.hi, x.lo))]
+    refs = [deriv(v) for v in dd_to_mp(core._DD(x.hi, x.lo))]
     _assert_grad(x.grad, refs, tol)
 
 
@@ -136,10 +135,10 @@ def test_div_gradient_by_zero(device):
     assert (~torch.isfinite(x.grad.hi[zero])).all()
     assert (~torch.isfinite(y.grad.hi[zero])).all()
     keep = ~zero
-    xm = dd_to_mp(dd.DD(x.hi[keep], x.lo[keep]))
-    ym = dd_to_mp(dd.DD(y.hi[keep], y.lo[keep]))
-    gx = dd_to_mp(dd.DD(x.grad.hi[keep], x.grad.lo[keep]))
-    gy = dd_to_mp(dd.DD(y.grad.hi[keep], y.grad.lo[keep]))
+    xm = dd_to_mp(core._DD(x.hi[keep], x.lo[keep]))
+    ym = dd_to_mp(core._DD(y.hi[keep], y.lo[keep]))
+    gx = dd_to_mp(core._DD(x.grad.hi[keep], x.grad.lo[keep]))
+    gy = dd_to_mp(core._DD(y.grad.hi[keep], y.grad.lo[keep]))
     for a, b, ga, gb in zip(xm, ym, gx, gy):
         assert abs(float((ga - 1 / b) / (1 / b))) <= 2.0**-95
         ref = -a / (b * b)
@@ -176,8 +175,8 @@ def test_div_gradients(device):
     x = _leaf(64, 152, device, 0.5, 10.0)
     y = _leaf(64, 153, device, 0.5, 10.0)
     (x / y).sum().backward()
-    xm = dd_to_mp(dd.DD(x.hi, x.lo))
-    ym = dd_to_mp(dd.DD(y.hi, y.lo))
+    xm = dd_to_mp(core._DD(x.hi, x.lo))
+    ym = dd_to_mp(core._DD(y.hi, y.lo))
     _assert_grad(x.grad, [1 / b for b in ym], 2.0**-95)
     _assert_grad(y.grad, [-a / (b * b) for a, b in zip(xm, ym)], 2.0**-95)
 
@@ -186,8 +185,8 @@ def test_pow_gradients(device):
     x = _leaf(64, 154, device, 0.5, 5.0)
     y = _leaf(64, 155, device, -2.0, 2.0)
     torch.pow(x, y).sum().backward()
-    xm = dd_to_mp(dd.DD(x.hi, x.lo))
-    ym = dd_to_mp(dd.DD(y.hi, y.lo))
+    xm = dd_to_mp(core._DD(x.hi, x.lo))
+    ym = dd_to_mp(core._DD(y.hi, y.lo))
     _assert_grad(x.grad, [b * a ** (b - 1) for a, b in zip(xm, ym)], 2.0**-92)
     _assert_grad(y.grad, [a**b * mpmath.log(a) for a, b in zip(xm, ym)], 2.0**-92)
 
@@ -196,7 +195,7 @@ def test_reused_operand_accumulates(device):
     # z = x*x + exp(x): the leaf gradient accumulates 2x + exp(x).
     x = _leaf(64, 156, device, -2.0, 2.0)
     (x * x + torch.exp(x)).sum().backward()
-    refs = [2 * v + mpmath.exp(v) for v in dd_to_mp(dd.DD(x.hi, x.lo))]
+    refs = [2 * v + mpmath.exp(v) for v in dd_to_mp(core._DD(x.hi, x.lo))]
     _assert_grad(x.grad, refs, 2.0**-95)
 
 
@@ -205,8 +204,8 @@ def test_chain_gradients(device):
     x = _leaf(64, 157, device, -1.0, 1.0)
     y = _leaf(64, 158, device, -2.0, 2.0)
     torch.exp(torch.sin(x) * torch.tanh(y)).sum().backward()
-    xm = dd_to_mp(dd.DD(x.hi, x.lo))
-    ym = dd_to_mp(dd.DD(y.hi, y.lo))
+    xm = dd_to_mp(core._DD(x.hi, x.lo))
+    ym = dd_to_mp(core._DD(y.hi, y.lo))
     zs = [mpmath.exp(mpmath.sin(a) * mpmath.tanh(b)) for a, b in zip(xm, ym)]
     _assert_grad(
         x.grad,

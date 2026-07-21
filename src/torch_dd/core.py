@@ -38,7 +38,7 @@ from . import native
 from .eft import quick_two_sum, two_prod, two_sum
 
 
-class DD(NamedTuple):
+class _DD(NamedTuple):
     """A normalized double-double value (hi + lo)."""
 
     hi: Tensor
@@ -58,7 +58,7 @@ def _use_native(*tensors: Tensor) -> bool:
     return all(t.device == device for t in tensors)
 
 
-def _bc2(x: DD, y: DD):
+def _bc2(x: _DD, y: _DD):
     shape = torch.broadcast_shapes(x.hi.shape, y.hi.shape)
     return (
         x.hi.expand(shape).contiguous(),
@@ -68,7 +68,7 @@ def _bc2(x: DD, y: DD):
     )
 
 
-def _bc_d(x: DD, d: Tensor):
+def _bc_d(x: _DD, d: Tensor):
     shape = torch.broadcast_shapes(x.hi.shape, d.shape)
     return (
         x.hi.expand(shape).contiguous(),
@@ -80,21 +80,21 @@ def _bc_d(x: DD, d: Tensor):
 # ---------------------------------------------------------------- conversions
 
 
-def from_tensor(t: Tensor) -> DD:
+def from_tensor(t: Tensor) -> _DD:
     """Convert a floating-point tensor to DD (exact)."""
     if not t.dtype.is_floating_point:
         raise TypeError(f"expected a floating-point tensor (got: {t.dtype})")
     hi = t.to(torch.float64)
-    return DD(hi, torch.zeros_like(hi))
+    return _DD(hi, torch.zeros_like(hi))
 
 
-def from_hilo(hi: Tensor, lo: Tensor) -> DD:
+def from_hilo(hi: Tensor, lo: Tensor) -> _DD:
     """Normalize an arbitrary float64 pair into a DD representing hi + lo."""
     _require_f64(hi, lo)
-    return DD(*two_sum(hi, lo))
+    return _DD(*two_sum(hi, lo))
 
 
-def to_tensor(x: DD) -> Tensor:
+def to_tensor(x: _DD) -> Tensor:
     """Return the nearest float64 (equal to hi for a normalized DD)."""
     return x.hi
 
@@ -102,11 +102,11 @@ def to_tensor(x: DD) -> Tensor:
 # ---------------------------------------------------------------- arithmetic
 
 
-def add(x: DD, y: DD) -> DD:
+def add(x: _DD, y: _DD) -> _DD:
     """Addition (accurate variant). Relative error <= 3 * 2**-106."""
     _require_f64(x.hi, x.lo, y.hi, y.lo)
     if _use_native(x.hi, y.hi):
-        return DD(*torch.ops.torch_dd.add_dd(*_bc2(x, y)))
+        return _DD(*torch.ops.torch_dd.add_dd(*_bc2(x, y)))
     s_hi, s_lo = two_sum(x.hi, y.hi)
     t_hi, t_lo = two_sum(x.lo, y.lo)
     s_lo = s_lo + t_hi
@@ -118,47 +118,47 @@ def add(x: DD, y: DD) -> DD:
     # double result so inf/nan propagate as they would in float64.
     naive = x.hi + y.hi
     special = ~torch.isfinite(naive)
-    return DD(
+    return _DD(
         torch.where(special, naive, hi),
         torch.where(special, torch.zeros_like(lo), lo),
     )
 
 
-def add_d(x: DD, d: Tensor) -> DD:
+def add_d(x: _DD, d: Tensor) -> _DD:
     """DD + float64 tensor."""
     _require_f64(x.hi, x.lo, d)
     if _use_native(x.hi, d):
-        return DD(*torch.ops.torch_dd.add_dd_d(*_bc_d(x, d)))
+        return _DD(*torch.ops.torch_dd.add_dd_d(*_bc_d(x, d)))
     s_hi, s_lo = two_sum(x.hi, d)
     s_lo = s_lo + x.lo
     hi, lo = quick_two_sum(s_hi, s_lo)
     naive = x.hi + d
     special = ~torch.isfinite(naive)
-    return DD(
+    return _DD(
         torch.where(special, naive, hi),
         torch.where(special, torch.zeros_like(lo), lo),
     )
 
 
-def neg(x: DD) -> DD:
+def neg(x: _DD) -> _DD:
     _require_f64(x.hi, x.lo)
     if _use_native(x.hi):
-        return DD(*torch.ops.torch_dd.neg_dd(x.hi.contiguous(), x.lo.contiguous()))
-    return DD(-x.hi, -x.lo)
+        return _DD(*torch.ops.torch_dd.neg_dd(x.hi.contiguous(), x.lo.contiguous()))
+    return _DD(-x.hi, -x.lo)
 
 
-def sub(x: DD, y: DD) -> DD:
+def sub(x: _DD, y: _DD) -> _DD:
     _require_f64(x.hi, x.lo, y.hi, y.lo)
     if _use_native(x.hi, y.hi):
-        return DD(*torch.ops.torch_dd.sub_dd(*_bc2(x, y)))
+        return _DD(*torch.ops.torch_dd.sub_dd(*_bc2(x, y)))
     return add(x, neg(y))
 
 
-def mul(x: DD, y: DD) -> DD:
+def mul(x: _DD, y: _DD) -> _DD:
     """Multiplication. Relative error <= 7 * 2**-106."""
     _require_f64(x.hi, x.lo, y.hi, y.lo)
     if _use_native(x.hi, y.hi):
-        return DD(*torch.ops.torch_dd.mul_dd(*_bc2(x, y)))
+        return _DD(*torch.ops.torch_dd.mul_dd(*_bc2(x, y)))
     p_hi, p_lo = two_prod(x.hi, y.hi)
     # A non-finite leading product poisons the error term (inf - inf = nan
     # inside two_prod's fma), so fall back to the IEEE double product with a
@@ -166,28 +166,28 @@ def mul(x: DD, y: DD) -> DD:
     special = ~torch.isfinite(p_hi)
     p_lo = p_lo + (x.hi * y.lo + x.lo * y.hi)
     hi, lo = quick_two_sum(p_hi, p_lo)
-    return DD(
+    return _DD(
         torch.where(special, p_hi, hi),
         torch.where(special, torch.zeros_like(lo), lo),
     )
 
 
-def mul_d(x: DD, d: Tensor) -> DD:
+def mul_d(x: _DD, d: Tensor) -> _DD:
     """DD * float64 tensor."""
     _require_f64(x.hi, x.lo, d)
     if _use_native(x.hi, d):
-        return DD(*torch.ops.torch_dd.mul_dd_d(*_bc_d(x, d)))
+        return _DD(*torch.ops.torch_dd.mul_dd_d(*_bc_d(x, d)))
     p_hi, p_lo = two_prod(x.hi, d)
     special = ~torch.isfinite(p_hi)
     p_lo = p_lo + x.lo * d
     hi, lo = quick_two_sum(p_hi, p_lo)
-    return DD(
+    return _DD(
         torch.where(special, p_hi, hi),
         torch.where(special, torch.zeros_like(lo), lo),
     )
 
 
-def div(x: DD, y: DD) -> DD:
+def div(x: _DD, y: _DD) -> _DD:
     """Division. The algorithm is chosen per device, mirroring the native
     kernels bit-for-bit and following measured performance:
 
@@ -208,18 +208,18 @@ def div(x: DD, y: DD) -> DD:
     """
     _require_f64(x.hi, x.lo, y.hi, y.lo)
     if _use_native(x.hi, y.hi):
-        return DD(*torch.ops.torch_dd.div_dd(*_bc2(x, y)))
+        return _DD(*torch.ops.torch_dd.div_dd(*_bc2(x, y)))
     if x.hi.is_cuda:
         bits = y.hi.contiguous().view(torch.int64)
         exp = torch.clamp(((bits >> 52) & 0x7FF) - 1022, max=1022)
         scale = ((1023 - exp) << 52).view(torch.float64)
-        xs = DD(x.hi * scale, x.lo * scale)
-        ys = DD(y.hi * scale, y.lo * scale)
+        xs = _DD(x.hi * scale, x.lo * scale)
+        ys = _DD(y.hi * scale, y.lo * scale)
         t = 1.0 / ys.hi
         p, e = two_prod(ys.hi, t)
         r_hi = (1.0 - p) - e
         r_lo = -(ys.lo * t)
-        m = add_d(mul_d(DD(*two_sum(r_hi, r_lo)), t), t)
+        m = add_d(mul_d(_DD(*two_sum(r_hi, r_lo)), t), t)
         return mul(xs, m)
     q1 = x.hi / y.hi
     r = sub(x, mul_d(y, q1))
@@ -227,15 +227,15 @@ def div(x: DD, y: DD) -> DD:
     r = sub(r, mul_d(y, q2))
     q3 = r.hi / y.hi
     q_hi, q_lo = quick_two_sum(q1, q2)
-    return add_d(DD(q_hi, q_lo), q3)
+    return add_d(_DD(q_hi, q_lo), q3)
 
 
-def abs(x: DD) -> DD:  # noqa: A001 - named after torch.abs
+def abs(x: _DD) -> _DD:  # noqa: A001 - named after torch.abs
     _require_f64(x.hi, x.lo)
     if _use_native(x.hi):
-        return DD(*torch.ops.torch_dd.abs_dd(x.hi.contiguous(), x.lo.contiguous()))
+        return _DD(*torch.ops.torch_dd.abs_dd(x.hi.contiguous(), x.lo.contiguous()))
     negative = x.hi < 0
-    return DD(
+    return _DD(
         torch.where(negative, -x.hi, x.hi),
         torch.where(negative, -x.lo, x.lo),
     )
@@ -244,24 +244,24 @@ def abs(x: DD) -> DD:  # noqa: A001 - named after torch.abs
 # ---------------------------------------------------------------- math
 
 
-def sqrt(x: DD) -> DD:
+def sqrt(x: _DD) -> _DD:
     """Square root: one Newton step from a float64 seed (QD algorithm).
 
     Follows torch semantics for special values: sqrt of a negative value is nan.
     """
     _require_f64(x.hi, x.lo)
     if _use_native(x.hi):
-        return DD(*torch.ops.torch_dd.sqrt_dd(x.hi.contiguous(), x.lo.contiguous()))
+        return _DD(*torch.ops.torch_dd.sqrt_dd(x.hi.contiguous(), x.lo.contiguous()))
     inv = 1.0 / torch.sqrt(x.hi)
     ax = x.hi * inv
-    diff = sub(x, DD(*two_prod(ax, ax)))
+    diff = sub(x, _DD(*two_prod(ax, ax)))
     corr = diff.hi * (inv * 0.5)
     s_hi, s_lo = two_sum(ax, corr)
     # sqrt(0) must be 0, but the Newton step computes 0 * inf = nan there.
     zero = x.hi == 0
     s_hi = torch.where(zero, torch.zeros_like(s_hi), s_hi)
     s_lo = torch.where(zero, torch.zeros_like(s_lo), s_lo)
-    return DD(s_hi, s_lo)
+    return _DD(s_hi, s_lo)
 
 
 # ---------------------------------------------------------------- reductions
@@ -271,7 +271,7 @@ def sqrt(x: DD) -> DD:
 _SUM_CHUNK = 4096
 
 
-def sum(x: DD, dim: int | None = None, keepdim: bool = False) -> DD:
+def sum(x: _DD, dim: int | None = None, keepdim: bool = False) -> _DD:
     """Sum in DD precision.
 
     The pure-torch path uses a pairwise (tree) reduction; the native path
@@ -285,16 +285,16 @@ def sum(x: DD, dim: int | None = None, keepdim: bool = False) -> DD:
             return _native_sum_flat(x.hi, x.lo)
         return _native_sum_dim(x, dim % x.hi.dim(), keepdim)
     if dim is None:
-        total = _tree_sum(DD(x.hi.reshape(-1), x.lo.reshape(-1)), 0)
-        return DD(total.hi.reshape(()), total.lo.reshape(()))
+        total = _tree_sum(_DD(x.hi.reshape(-1), x.lo.reshape(-1)), 0)
+        return _DD(total.hi.reshape(()), total.lo.reshape(()))
     d = dim % x.hi.dim()
     total = _tree_sum(x, d)
     if keepdim:
         return total
-    return DD(total.hi.squeeze(d), total.lo.squeeze(d))
+    return _DD(total.hi.squeeze(d), total.lo.squeeze(d))
 
 
-def _native_sum_flat(hi: Tensor, lo: Tensor) -> DD:
+def _native_sum_flat(hi: Tensor, lo: Tensor) -> _DD:
     hi = hi.reshape(-1).contiguous()
     lo = lo.reshape(-1).contiguous()
     n = hi.numel()
@@ -309,10 +309,10 @@ def _native_sum_flat(hi: Tensor, lo: Tensor) -> DD:
         )
         n = rows
     hi, lo = torch.ops.torch_dd.sum_dd_rows(hi.view(1, n), lo.view(1, n))
-    return DD(hi.reshape(()), lo.reshape(()))
+    return _DD(hi.reshape(()), lo.reshape(()))
 
 
-def _native_sum_dim(x: DD, d: int, keepdim: bool) -> DD:
+def _native_sum_dim(x: _DD, d: int, keepdim: bool) -> _DD:
     hi = x.hi.movedim(d, -1).contiguous()
     lo = x.lo.movedim(d, -1).contiguous()
     k = hi.shape[-1]
@@ -324,21 +324,21 @@ def _native_sum_dim(x: DD, d: int, keepdim: bool) -> DD:
     if keepdim:
         s_hi = s_hi.unsqueeze(d)
         s_lo = s_lo.unsqueeze(d)
-    return DD(s_hi, s_lo)
+    return _DD(s_hi, s_lo)
 
 
-def _tree_sum(x: DD, d: int) -> DD:
+def _tree_sum(x: _DD, d: int) -> _DD:
     """Reduce dimension d to size 1 by repeatedly adding the two halves."""
     n = x.hi.size(d)
     if n == 0:
         shape = list(x.hi.shape)
         shape[d] = 1
         zero = x.hi.new_zeros(shape)
-        return DD(zero, torch.zeros_like(zero))
+        return _DD(zero, torch.zeros_like(zero))
     acc = x
     while n > 1:
         m = (n + 1) // 2
-        first = DD(acc.hi.narrow(d, 0, m), acc.lo.narrow(d, 0, m))
+        first = _DD(acc.hi.narrow(d, 0, m), acc.lo.narrow(d, 0, m))
         second_hi = acc.hi.narrow(d, m, n - m)
         second_lo = acc.lo.narrow(d, m, n - m)
         if n - m < m:
@@ -347,23 +347,23 @@ def _tree_sum(x: DD, d: int) -> DD:
             pad = second_hi.new_zeros(pad_shape)
             second_hi = torch.cat([second_hi, pad], dim=d)
             second_lo = torch.cat([second_lo, torch.zeros_like(pad)], dim=d)
-        acc = add(first, DD(second_hi, second_lo))
+        acc = add(first, _DD(second_hi, second_lo))
         n = m
     return acc
 
 
-def _where_dd(cond: Tensor, a: DD, b: DD) -> DD:
-    return DD(torch.where(cond, a.hi, b.hi), torch.where(cond, a.lo, b.lo))
+def _where_dd(cond: Tensor, a: _DD, b: _DD) -> _DD:
+    return _DD(torch.where(cond, a.hi, b.hi), torch.where(cond, a.lo, b.lo))
 
 
-def _tree_extreme(x: DD, d: int, largest: bool) -> DD:
+def _tree_extreme(x: _DD, d: int, largest: bool) -> _DD:
     """Reduce dimension d to size 1 by pairwise max/min (lexicographic)."""
     n = x.hi.size(d)
     pad_value = -torch.inf if largest else torch.inf
     acc = x
     while n > 1:
         m = (n + 1) // 2
-        first = DD(acc.hi.narrow(d, 0, m), acc.lo.narrow(d, 0, m))
+        first = _DD(acc.hi.narrow(d, 0, m), acc.lo.narrow(d, 0, m))
         second_hi = acc.hi.narrow(d, m, n - m)
         second_lo = acc.lo.narrow(d, m, n - m)
         if n - m < m:
@@ -372,36 +372,36 @@ def _tree_extreme(x: DD, d: int, largest: bool) -> DD:
             pad = second_hi.new_full(pad_shape, pad_value)
             second_hi = torch.cat([second_hi, pad], dim=d)
             second_lo = torch.cat([second_lo, torch.zeros_like(pad)], dim=d)
-        second = DD(second_hi, second_lo)
+        second = _DD(second_hi, second_lo)
         take = gt(first, second) if largest else lt(first, second)
         acc = _where_dd(take, first, second)
         n = m
     return acc
 
 
-def _extreme(x: DD, dim: int | None, keepdim: bool, largest: bool) -> DD:
+def _extreme(x: _DD, dim: int | None, keepdim: bool, largest: bool) -> _DD:
     _require_f64(x.hi, x.lo)
     if dim is None:
-        total = _tree_extreme(DD(x.hi.reshape(-1), x.lo.reshape(-1)), 0, largest)
-        return DD(total.hi.reshape(()), total.lo.reshape(()))
+        total = _tree_extreme(_DD(x.hi.reshape(-1), x.lo.reshape(-1)), 0, largest)
+        return _DD(total.hi.reshape(()), total.lo.reshape(()))
     d = dim % x.hi.dim()
     total = _tree_extreme(x, d, largest)
     if keepdim:
         return total
-    return DD(total.hi.squeeze(d), total.lo.squeeze(d))
+    return _DD(total.hi.squeeze(d), total.lo.squeeze(d))
 
 
-def amax(x: DD, dim: int | None = None, keepdim: bool = False) -> DD:
+def amax(x: _DD, dim: int | None = None, keepdim: bool = False) -> _DD:
     """Maximum in DD precision (lexicographic pairwise reduction)."""
     return _extreme(x, dim, keepdim, largest=True)
 
 
-def amin(x: DD, dim: int | None = None, keepdim: bool = False) -> DD:
+def amin(x: _DD, dim: int | None = None, keepdim: bool = False) -> _DD:
     """Minimum in DD precision (lexicographic pairwise reduction)."""
     return _extreme(x, dim, keepdim, largest=False)
 
 
-def mean(x: DD, dim: int | None = None, keepdim: bool = False) -> DD:
+def mean(x: _DD, dim: int | None = None, keepdim: bool = False) -> _DD:
     """Mean: DD sum followed by one full-precision DD division."""
     _require_f64(x.hi, x.lo)
     count = x.hi.numel() if dim is None else x.hi.size(dim)
@@ -412,7 +412,7 @@ def mean(x: DD, dim: int | None = None, keepdim: bool = False) -> DD:
     return div(total, denom)
 
 
-def mm(x: DD, y: DD) -> DD:
+def mm(x: _DD, y: _DD) -> _DD:
     """2-D matrix multiply in DD precision.
 
     The pure-torch path materializes the full (n, k, m) product tensor and
@@ -437,7 +437,7 @@ def mm(x: DD, y: DD) -> DD:
                 # cuBLAS status error is recoverable, so the context is intact.
                 pass
     if _use_native(x.hi, y.hi):
-        return DD(
+        return _DD(
             *torch.ops.torch_dd.mm_dd(
                 x.hi.contiguous(),
                 x.lo.contiguous(),
@@ -446,8 +446,8 @@ def mm(x: DD, y: DD) -> DD:
             )
         )
     prod = mul(
-        DD(x.hi.unsqueeze(2), x.lo.unsqueeze(2)),
-        DD(y.hi.unsqueeze(0), y.lo.unsqueeze(0)),
+        _DD(x.hi.unsqueeze(2), x.lo.unsqueeze(2)),
+        _DD(y.hi.unsqueeze(0), y.lo.unsqueeze(0)),
     )
     return sum(prod, dim=1)
 
@@ -461,42 +461,42 @@ def mm(x: DD, y: DD) -> DD:
 _CMP_MODES = {"eq": 0, "ne": 1, "lt": 2, "le": 3, "gt": 4, "ge": 5}
 
 
-def _cmp_native(x: DD, y: DD, mode: str) -> Tensor:
+def _cmp_native(x: _DD, y: _DD, mode: str) -> Tensor:
     ah, al, bh, bl = _bc2(x, y)
     return torch.ops.torch_dd.cmp_dd(ah, al, bh, bl, _CMP_MODES[mode])
 
 
-def eq(x: DD, y: DD) -> Tensor:
+def eq(x: _DD, y: _DD) -> Tensor:
     if _use_native(x.hi, y.hi):
         return _cmp_native(x, y, "eq")
     return (x.hi == y.hi) & (x.lo == y.lo)
 
 
-def ne(x: DD, y: DD) -> Tensor:
+def ne(x: _DD, y: _DD) -> Tensor:
     if _use_native(x.hi, y.hi):
         return _cmp_native(x, y, "ne")
     return ~eq(x, y)
 
 
-def lt(x: DD, y: DD) -> Tensor:
+def lt(x: _DD, y: _DD) -> Tensor:
     if _use_native(x.hi, y.hi):
         return _cmp_native(x, y, "lt")
     return (x.hi < y.hi) | ((x.hi == y.hi) & (x.lo < y.lo))
 
 
-def le(x: DD, y: DD) -> Tensor:
+def le(x: _DD, y: _DD) -> Tensor:
     if _use_native(x.hi, y.hi):
         return _cmp_native(x, y, "le")
     return (x.hi < y.hi) | ((x.hi == y.hi) & (x.lo <= y.lo))
 
 
-def gt(x: DD, y: DD) -> Tensor:
+def gt(x: _DD, y: _DD) -> Tensor:
     if _use_native(x.hi, y.hi):
         return _cmp_native(x, y, "gt")
     return lt(y, x)
 
 
-def ge(x: DD, y: DD) -> Tensor:
+def ge(x: _DD, y: _DD) -> Tensor:
     if _use_native(x.hi, y.hi):
         return _cmp_native(x, y, "ge")
     return le(y, x)

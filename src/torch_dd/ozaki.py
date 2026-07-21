@@ -188,10 +188,10 @@ def _mm_cuda(core, x, y):
             ef.to(torch.int32).reshape(-1).contiguous(),
             _SLICE_BITS,
         )
-        acc = core.DD(oh.view(n_p, m_p), ol.view(n_p, m_p))
+        acc = core._DD(oh.view(n_p, m_p), ol.view(n_p, m_p))
     else:
         zero = torch.zeros(n_p, m_p, dtype=torch.float64, device=device)
-        acc = core.DD(zero, torch.zeros_like(zero))
+        acc = core._DD(zero, torch.zeros_like(zero))
         for level in range(_LEVELS - 1, -1, -1):  # ascending magnitude
             e = ef - _SLICE_BITS * (level + 2)
             half = e >> 1
@@ -199,17 +199,17 @@ def _mm_cuda(core, x, y):
             # of the scale itself; each term is exact, only add_d rounds.
             term = levels[level] * _exp2i(half) * _exp2i(e - half)
             acc = core.add_d(acc, term)
-    return core.DD(acc.hi[:n, :m].contiguous(), acc.lo[:n, :m].contiguous())
+    return core._DD(acc.hi[:n, :m].contiguous(), acc.lo[:n, :m].contiguous())
 
 
 def _pad(core, mat, rows, cols):
     if mat.hi.shape == (rows, cols):
-        return core.DD(mat.hi.contiguous(), mat.lo.contiguous())
+        return core._DD(mat.hi.contiguous(), mat.lo.contiguous())
     hi = mat.hi.new_zeros(rows, cols)
     lo = mat.hi.new_zeros(rows, cols)
     hi[: mat.hi.size(0), : mat.hi.size(1)] = mat.hi
     lo[: mat.hi.size(0), : mat.hi.size(1)] = mat.lo
-    return core.DD(hi, lo)
+    return core._DD(hi, lo)
 
 
 def _digits_int8(core, mat, reduce_dim):
@@ -227,13 +227,13 @@ def _digits_int8(core, mat, reduce_dim):
             mat.hi, mat.lo, e_full, _NUM_SLICES, _SLICE_BITS
         )
         return d.view(_NUM_SLICES, *mat.hi.shape), exp
-    r = core.DD(torch.ldexp(mat.hi, -exp), torch.ldexp(mat.lo, -exp))
+    r = core._DD(torch.ldexp(mat.hi, -exp), torch.ldexp(mat.lo, -exp))
     digits = torch.empty(
         _NUM_SLICES, *mat.hi.shape, dtype=torch.int8, device=mat.hi.device
     )
     step = float(1 << _SLICE_BITS)
     for t in range(_NUM_SLICES):
-        r = core.DD(r.hi * step, r.lo * step)
+        r = core._DD(r.hi * step, r.lo * step)
         c = torch.round(r.hi)
         digits[t] = c.to(torch.int8)
         r = core.add_d(r, -c)
@@ -270,7 +270,7 @@ def _mm_cpu(core, x, y):
     b_digits, e_b = _digits_f64(core, y, reduce_dim=0, beta=beta, p=p)
 
     zero = torch.zeros(x.hi.size(0), y.hi.size(1), dtype=torch.float64)
-    acc = core.DD(zero, torch.zeros_like(zero))
+    acc = core._DD(zero, torch.zeros_like(zero))
     # Pairs beyond level p-1 fall below the coverage target and are
     # truncated (accounted for in the _contract_ok budget). Levels are
     # accumulated from the smallest magnitude upward; the scalar weights
@@ -283,7 +283,7 @@ def _mm_cpu(core, x, y):
     # Restore the shared exponents (exact power-of-two scalings).
     hi = torch.ldexp(torch.ldexp(acc.hi, e_a), e_b)
     lo = torch.ldexp(torch.ldexp(acc.lo, e_a), e_b)
-    return core.DD(hi, lo)
+    return core._DD(hi, lo)
 
 
 def _digits_f64(core, mat, reduce_dim, beta, p):
@@ -294,11 +294,11 @@ def _digits_f64(core, mat, reduce_dim, beta, p):
     """
     mu = mat.hi.abs().amax(dim=reduce_dim, keepdim=True)
     exp = torch.frexp(mu).exponent  # int32; 0 where mu == 0
-    r = core.DD(torch.ldexp(mat.hi, -exp), torch.ldexp(mat.lo, -exp))
+    r = core._DD(torch.ldexp(mat.hi, -exp), torch.ldexp(mat.lo, -exp))
     digits = torch.empty(p, *mat.hi.shape, dtype=torch.float64)
     step = float(1 << beta)
     for t in range(p):
-        r = core.DD(r.hi * step, r.lo * step)
+        r = core._DD(r.hi * step, r.lo * step)
         c = torch.round(r.hi)
         digits[t] = c
         r = core.add_d(r, -c)

@@ -9,7 +9,7 @@ from fractions import Fraction
 
 import torch
 
-from torch_dd import split, two_prod, two_sum, quick_two_sum
+from torch_dd.eft import quick_two_sum, split, two_prod, two_sum
 
 from helpers import rand_f64
 

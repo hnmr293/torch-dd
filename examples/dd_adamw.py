@@ -21,26 +21,13 @@ from typing import cast
 
 import torch
 
-import torch_dd as dd
-from torch_dd import DD, DDTensor
-
-
-def _scale(x: DD, c: float) -> DD:
-    """x * c for a python-float scalar (exact-rounded f64 constant in DD)."""
-    return dd.mul_d(x, torch.full_like(x.hi, float(c)))
-
-
-def _div_scalar(x: DD, c: float) -> DD:
-    """x / c in DD (more accurate than multiplying by the f64 reciprocal)."""
-    return dd.div(x, DD(torch.full_like(x.hi, float(c)), torch.zeros_like(x.lo)))
+from torch_dd import DDTensor, ddtensor
 
 
 class DDAdamW:
-    """AdamW with double-double state. Mirrors the torch.optim.AdamW math.
-
-    Args mirror torch.optim.AdamW: ``lr``, ``betas``, ``eps``,
-    ``weight_decay``. ``params`` is any iterable of ``DDTensor`` leaves.
-    """
+    """AdamW with double-double state, mirroring torch.optim.AdamW. ``params``
+    is any iterable of ``DDTensor`` leaves; their ``.grad`` after backward is a
+    ``DDTensor`` and is consumed in DD."""
 
     def __init__(
         self,
@@ -61,12 +48,8 @@ class DDAdamW:
         self.eps = eps
         self.weight_decay = weight_decay
         self.t = 0
-        self._m = [
-            DD(torch.zeros_like(p.hi), torch.zeros_like(p.lo)) for p in self._params
-        ]
-        self._v = [
-            DD(torch.zeros_like(p.hi), torch.zeros_like(p.lo)) for p in self._params
-        ]
+        self._m = [ddtensor(torch.zeros_like(p.hi)) for p in self._params]
+        self._v = [ddtensor(torch.zeros_like(p.hi)) for p in self._params]
 
     def zero_grad(self) -> None:
         for p in self._params:
@@ -75,32 +58,21 @@ class DDAdamW:
     @torch.no_grad()
     def step(self) -> None:
         self.t += 1
-        bias1 = 1.0 - self.beta1**self.t
-        bias2 = 1.0 - self.beta2**self.t
+        b1, b2 = self.beta1, self.beta2
+        bias1 = 1.0 - b1**self.t
+        bias2 = 1.0 - b2**self.t
         for i, p in enumerate(self._params):
-            grad = p.grad
-            if grad is None:
+            g = p.grad
+            if g is None:
                 continue
-            grad = cast(DDTensor, grad)  # backward produces DDTensor grads
-            g = DD(grad.hi, grad.lo)
-            # Running moments, accumulated in DD so old contributions do not
-            # decay into float64 rounding noise.
-            m = dd.add(_scale(self._m[i], self.beta1), _scale(g, 1.0 - self.beta1))
-            v = dd.add(
-                _scale(self._v[i], self.beta2),
-                _scale(dd.mul(g, g), 1.0 - self.beta2),
-            )
+            # torch operator stubs type these results as Tensor; at runtime
+            # DDTensor's __torch_dispatch__ keeps them DDTensors.
+            m = cast(DDTensor, b1 * self._m[i] + (1.0 - b1) * g)
+            v = cast(DDTensor, b2 * self._v[i] + (1.0 - b2) * (g * g))
             self._m[i] = m
             self._v[i] = v
-            m_hat = _div_scalar(m, bias1)
-            v_hat = _div_scalar(v, bias2)
-            denom = dd.add_d(dd.sqrt(v_hat), torch.full_like(v_hat.hi, self.eps))
-            update = dd.div(m_hat, denom)
-            theta = DD(p.hi, p.lo)
-            # Decoupled weight decay: the wd*theta term is added to the update
-            # rather than to the gradient.
-            step = _scale(dd.add(update, _scale(theta, self.weight_decay)), self.lr)
-            new = dd.sub(theta, step)
-            # p.hi / p.lo are the parameter's storage tensors; copy in place.
+            update = (m / bias1) / (torch.sqrt(v / bias2) + self.eps)
+            # Decoupled weight decay: wd*theta joins the update, not the grad.
+            new = cast(DDTensor, p - self.lr * (update + self.weight_decay * p))
             p.hi.copy_(new.hi)
             p.lo.copy_(new.lo)

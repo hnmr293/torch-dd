@@ -13,8 +13,7 @@ import pytest
 import torch
 import torch.nn.functional as F
 
-import torch_dd as dd
-from torch_dd import DDTensor
+from torch_dd import DDTensor, core
 
 from helpers import dd_to_mp
 
@@ -28,12 +27,12 @@ def _leaf(shape, seed, device, lo=-2.0, hi=2.0):
         n *= s
     u = torch.rand(n, generator=gen, dtype=torch.float64) * (hi - lo) + lo
     tail = u * (torch.rand(n, generator=gen, dtype=torch.float64) - 0.5) * 2.0**-52
-    pair = dd.from_hilo(u.to(device), tail.to(device))
+    pair = core.from_hilo(u.to(device), tail.to(device))
     return DDTensor(pair.hi.reshape(shape), pair.lo.reshape(shape))
 
 
 def _mp(t):
-    return dd_to_mp(dd.DD(t.hi, t.lo))
+    return dd_to_mp(core._DD(t.hi, t.lo))
 
 
 def _fidelity(r, plain, tol=1e-12):

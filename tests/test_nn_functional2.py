@@ -15,8 +15,7 @@ import pytest
 import torch
 import torch.nn.functional as F
 
-import torch_dd as dd
-from torch_dd import DDTensor
+from torch_dd import DDTensor, core
 
 from helpers import dd_to_mp
 
@@ -32,12 +31,12 @@ def _leaf(shape, seed, device, lo=-3.0, hi=3.0):
         n *= s
     u = torch.rand(n, generator=gen, dtype=torch.float64) * (hi - lo) + lo
     tail = u * (torch.rand(n, generator=gen, dtype=torch.float64) - 0.5) * 2.0**-52
-    pair = dd.from_hilo(u.to(device), tail.to(device))
+    pair = core.from_hilo(u.to(device), tail.to(device))
     return DDTensor(pair.hi.reshape(shape), pair.lo.reshape(shape))
 
 
 def _mp(t):
-    return dd_to_mp(dd.DD(t.hi, t.lo))
+    return dd_to_mp(core._DD(t.hi, t.lo))
 
 
 def _assert_close(t, refs, tol=TOL):
@@ -433,8 +432,8 @@ def test_dropout_variants(device):
                 if (sl_hi == 0).all():
                     assert (r.lo[n, c] == 0).all()
                 else:
-                    scaled = dd.mul_d(
-                        dd.DD(x.hi[n, c], x.lo[n, c]),
+                    scaled = core.mul_d(
+                        core._DD(x.hi[n, c], x.lo[n, c]),
                         torch.full_like(x.hi[n, c], 2.0),
                     )
                     assert (r.hi[n, c] == scaled.hi).all()
@@ -464,8 +463,8 @@ def test_dropout_variants(device):
             if (r.hi[n, c] == 0).all():
                 assert (r.lo[n, c] == 0).all()
             else:
-                scaled = dd.mul_d(
-                    dd.DD(x4.hi[n, c], x4.lo[n, c]),
+                scaled = core.mul_d(
+                    core._DD(x4.hi[n, c], x4.lo[n, c]),
                     torch.full_like(x4.hi[n, c], 2.0),
                 )
                 assert (r.hi[n, c] == scaled.hi).all()
@@ -476,8 +475,8 @@ def test_rrelu(device):
     x = _leaf((64,), 242, device)
     r = F.rrelu(x, lower=0.1, upper=0.3, training=False)
     slope = (0.1 + 0.3) / 2
-    xd = dd.DD(x.hi, x.lo)
-    ref = dd.mul_d(xd, torch.full_like(x.hi, slope))
+    xd = core._DD(x.hi, x.lo)
+    ref = core.mul_d(xd, torch.full_like(x.hi, slope))
     neg = x.hi < 0
     # Positive half is the exact identity in DD (hi and lo unchanged).
     assert (r.hi[~neg] == x.hi[~neg]).all()

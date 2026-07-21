@@ -15,8 +15,7 @@ import mpmath
 import pytest
 import torch
 
-import torch_dd as dd
-from torch_dd import native
+from torch_dd import core, native
 
 from helpers import (
     ADD_TOL,
@@ -75,8 +74,8 @@ def _assert_dd_bitequal_special(a, b, msg=""):
     assert _bits_equal(a.hi, b.hi) and _bits_equal(a.lo, b.lo), msg
 
 
-BINARY_OPS = [dd.add, dd.sub, dd.mul, dd.div]
-UNARY_OPS = [dd.neg, dd.abs]
+BINARY_OPS = [core.add, core.sub, core.mul, core.div]
+UNARY_OPS = [core.neg, core.abs]
 
 
 def test_binary_ops_bitequal_python(device, force_python):
@@ -104,9 +103,9 @@ def test_sqrt_accuracy_native(device):
     # Newton seed is 1 ulp off the correctly rounded std::sqrt for ~1% of
     # inputs on CPU. Verify against mpmath directly instead.
     gen = torch.Generator().manual_seed(71)
-    x = dd.abs(rand_dd(512, gen, -100, 100, device))
+    x = core.abs(rand_dd(512, gen, -100, 100, device))
     refs = [mpmath.sqrt(v) for v in dd_to_mp(x)]
-    assert_close_mp(dd.sqrt(x), refs, 2.0**-100)
+    assert_close_mp(core.sqrt(x), refs, 2.0**-100)
 
 
 def test_scalar_variants_bitequal_python(device, force_python):
@@ -114,18 +113,20 @@ def test_scalar_variants_bitequal_python(device, force_python):
     gen = torch.Generator().manual_seed(73)
     d = rand_f64(512, gen, -100, 100).to(device)
     native.enable(False)
-    ref_add = dd.add_d(x, d)
-    ref_mul = dd.mul_d(x, d)
+    ref_add = core.add_d(x, d)
+    ref_mul = core.mul_d(x, d)
     native.enable(True)
-    _assert_dd_bitequal(dd.add_d(x, d), ref_add)
-    _assert_dd_bitequal(dd.mul_d(x, d), ref_mul)
+    _assert_dd_bitequal(core.add_d(x, d), ref_add)
+    _assert_dd_bitequal(core.mul_d(x, d), ref_mul)
 
 
 def test_comparisons_match_python(device, force_python):
     x, y = _pair(512, 74, device)
     # Force some exact hi ties so the lo comparison path is exercised.
-    y = dd.DD(torch.where(torch.arange(512, device=device) % 3 == 0, x.hi, y.hi), y.lo)
-    for op in [dd.eq, dd.ne, dd.lt, dd.le, dd.gt, dd.ge]:
+    y = core._DD(
+        torch.where(torch.arange(512, device=device) % 3 == 0, x.hi, y.hi), y.lo
+    )
+    for op in [core.eq, core.ne, core.lt, core.le, core.gt, core.ge]:
         native.enable(False)
         ref = op(x, y)
         native.enable(True)
@@ -136,29 +137,29 @@ def test_top_binade_and_directed_cases(device, force_python):
     # DBL_MAX-band operands: the FMA path needs no split, the reference uses
     # the guarded Dekker split; both must produce the identical exact result.
     dbl_max = 1.7976931348623157e308
-    a = dd.from_tensor(
+    a = core.from_tensor(
         torch.tensor(
             [dbl_max, -dbl_max, 1e300, 6.7e299], dtype=torch.float64, device=device
         )
     )
-    b = dd.from_tensor(
+    b = core.from_tensor(
         torch.tensor([2.0**-30, 0.5, 3.5e-9, 2.0], dtype=torch.float64, device=device)
     )
     native.enable(False)
-    ref = dd.mul(a, b)
+    ref = core.mul(a, b)
     native.enable(True)
-    _assert_dd_bitequal(dd.mul(a, b), ref)
+    _assert_dd_bitequal(core.mul(a, b), ref)
 
 
 def test_accuracy_vs_mpmath_native(device):
     # Independent accuracy check that does not rely on the python reference.
     x, y = _pair(256, 75, device)
-    for op, tol in [(dd.add, ADD_TOL), (dd.mul, MUL_TOL), (dd.div, DIV_TOL)]:
+    for op, tol in [(core.add, ADD_TOL), (core.mul, MUL_TOL), (core.div, DIV_TOL)]:
         refs = [
             {
-                dd.add: lambda a, b: a + b,
-                dd.mul: lambda a, b: a * b,
-                dd.div: lambda a, b: a / b,
+                core.add: lambda a, b: a + b,
+                core.mul: lambda a, b: a * b,
+                core.div: lambda a, b: a / b,
             }[op](a, b)
             for a, b in zip(dd_to_mp(x), dd_to_mp(y))
         ]
@@ -168,10 +169,10 @@ def test_accuracy_vs_mpmath_native(device):
 def test_sum_native_accuracy(device):
     gen = torch.Generator().manual_seed(76)
     x = rand_dd(4097, gen, 0, 30, device)
-    x = dd.abs(x)
+    x = core.abs(x)
     ref = sum(dd_to_mp(x), mpmath.mpf(0))
     # Sequential-chunk accumulation: allow an O(n * 2**-105) bound.
-    val = dd_to_mp(dd.sum(x))[0]
+    val = dd_to_mp(core.sum(x))[0]
     assert abs((val - ref) / ref) <= 4097 * 2.0**-105
 
 
@@ -180,9 +181,9 @@ def test_mm_native_accuracy(device):
     k = 96
     a_flat = rand_dd(4 * k, gen, -10, 10, device)
     b_flat = rand_dd(k * 3, gen, -10, 10, device)
-    a = dd.DD(a_flat.hi.reshape(4, k), a_flat.lo.reshape(4, k))
-    b = dd.DD(b_flat.hi.reshape(k, 3), b_flat.lo.reshape(k, 3))
-    c = dd.mm(a, b)
+    a = core._DD(a_flat.hi.reshape(4, k), a_flat.lo.reshape(4, k))
+    b = core._DD(b_flat.hi.reshape(k, 3), b_flat.lo.reshape(k, 3))
+    c = core.mm(a, b)
     a_mp = [[v for v in row] for row in _to_rows(a)]
     b_mp = _to_rows(b)
     vals = dd_to_mp(c)
@@ -244,7 +245,7 @@ _SPECIAL_LO = [
 
 
 def _special_dd(device):
-    return dd.DD(
+    return core._DD(
         torch.tensor(_SPECIAL_HI, dtype=torch.float64, device=device),
         torch.tensor(_SPECIAL_LO, dtype=torch.float64, device=device),
     )
@@ -257,8 +258,8 @@ def test_binary_special_values_bitequal_python(device, force_python):
     n = a.hi.numel()
     # All ordered pairs (i, j): tile a against a rolled copy so each element
     # of a meets every element of a.
-    ai = dd.DD(a.hi.repeat_interleave(n), a.lo.repeat_interleave(n))
-    aj = dd.DD(a.hi.repeat(n), a.lo.repeat(n))
+    ai = core._DD(a.hi.repeat_interleave(n), a.lo.repeat_interleave(n))
+    aj = core._DD(a.hi.repeat(n), a.lo.repeat(n))
     for op in BINARY_OPS:
         native.enable(False)
         ref = op(ai, aj)
@@ -271,9 +272,9 @@ def test_scalar_special_values_bitequal_python(device, force_python):
     # 異常系: add_d / mul_d with inf/nan/+-0 scalars against special DDs.
     a = _special_dd(device)
     n = a.hi.numel()
-    ai = dd.DD(a.hi.repeat_interleave(n), a.lo.repeat_interleave(n))
+    ai = core._DD(a.hi.repeat_interleave(n), a.lo.repeat_interleave(n))
     d = a.hi.repeat(n).contiguous()
-    for op in (dd.add_d, dd.mul_d):
+    for op in (core.add_d, core.mul_d):
         native.enable(False)
         ref = op(ai, d)
         native.enable(True)
@@ -297,7 +298,7 @@ def test_sqrt_special_values_bitequal_python(device, force_python):
     # and the python seed (torch.sqrt) agree exactly on these exceptional
     # inputs (the 1-ulp seed discrepancy only affects generic positive
     # values), so bit-equality including matching NaN slots is required here.
-    x = dd.DD(
+    x = core._DD(
         torch.tensor(
             [0.0, -0.0, -1.0, -4.0, float("inf"), float("nan")],
             dtype=torch.float64,
@@ -306,9 +307,9 @@ def test_sqrt_special_values_bitequal_python(device, force_python):
         torch.zeros(6, dtype=torch.float64, device=device),
     )
     native.enable(False)
-    ref = dd.sqrt(x)
+    ref = core.sqrt(x)
     native.enable(True)
-    got = dd.sqrt(x)
+    got = core.sqrt(x)
     _assert_dd_bitequal_special(got, ref)
 
 
@@ -327,14 +328,14 @@ def test_add_inf_matches_ieee(device):
         dtype=torch.float64,
         device=device,
     )
-    x = dd.DD(ah, torch.zeros_like(ah))
-    y = dd.DD(bh, torch.zeros_like(bh))
-    r = dd.add(x, y)
+    x = core._DD(ah, torch.zeros_like(ah))
+    y = core._DD(bh, torch.zeros_like(bh))
+    r = core.add(x, y)
     ieee = ah + bh
     assert _bits_equal(r.hi, ieee)
     assert (r.lo == 0).all()
     # Scalar variant takes the same guarded path.
-    r_d = dd.add_d(x, bh)
+    r_d = core.add_d(x, bh)
     assert _bits_equal(r_d.hi, ieee)
     assert (r_d.lo == 0).all()
 
@@ -394,8 +395,8 @@ def _boundary_pair(device):
     )
     b_lo = b_hi * 2.0**-55
     return (
-        dd.from_hilo(a_hi, a_lo),
-        dd.from_hilo(b_hi, b_lo),
+        core.from_hilo(a_hi, a_lo),
+        core.from_hilo(b_hi, b_lo),
     )
 
 
@@ -417,7 +418,7 @@ def test_scalar_boundary_bitequal_python(device, force_python):
     # 境界値: add_d / mul_d across the same split/scale/binade thresholds.
     x, y = _boundary_pair(device)
     d = y.hi.contiguous()
-    for op in (dd.add_d, dd.mul_d):
+    for op in (core.add_d, core.mul_d):
         native.enable(False)
         ref = op(x, d)
         native.enable(True)
@@ -444,12 +445,12 @@ def test_div_subnormal_scale_bitequal_python(device, force_python):
         dtype=torch.float64,
         device=device,
     )
-    x = dd.from_hilo(num_hi, num_hi * 2.0**-54)
-    y = dd.from_hilo(den_hi, torch.zeros_like(den_hi))
+    x = core.from_hilo(num_hi, num_hi * 2.0**-54)
+    y = core.from_hilo(den_hi, torch.zeros_like(den_hi))
     native.enable(False)
-    ref = dd.div(x, y)
+    ref = core.div(x, y)
     native.enable(True)
-    got = dd.div(x, y)
+    got = core.div(x, y)
     _assert_dd_bitequal_special(got, ref)
 
 
@@ -465,11 +466,13 @@ def test_sqrt_boundary_accuracy_native(device):
         dtype=torch.float64,
         device=device,
     )
-    x = dd.from_hilo(hi, torch.where(hi > 1e-290, hi * 2.0**-54, torch.zeros_like(hi)))
+    x = core.from_hilo(
+        hi, torch.where(hi > 1e-290, hi * 2.0**-54, torch.zeros_like(hi))
+    )
     refs = [mpmath.sqrt(v) for v in dd_to_mp(x)]
     # sqrt(2**-1040) ~ 2**-520 keeps lo normal, so full DD accuracy holds; the
     # boundary is the operand magnitude, not the result.
-    assert_close_mp(dd.sqrt(x), refs, 2.0**-100)
+    assert_close_mp(core.sqrt(x), refs, 2.0**-100)
 
 
 def test_accuracy_vs_mpmath_native_boundary(device):
@@ -501,10 +504,10 @@ def test_accuracy_vs_mpmath_native_boundary(device):
         device=device,
     )
     b_lo = b_hi * 2.0**-55
-    x = dd.from_hilo(a_hi, a_lo)
-    y = dd.from_hilo(b_hi, b_lo)
-    for op, tol in [(dd.mul, MUL_TOL), (dd.div, DIV_TOL)]:
-        f = {dd.mul: lambda a, b: a * b, dd.div: lambda a, b: a / b}[op]
+    x = core.from_hilo(a_hi, a_lo)
+    y = core.from_hilo(b_hi, b_lo)
+    for op, tol in [(core.mul, MUL_TOL), (core.div, DIV_TOL)]:
+        f = {core.mul: lambda a, b: a * b, core.div: lambda a, b: a / b}[op]
         refs = [f(a, b) for a, b in zip(dd_to_mp(x), dd_to_mp(y))]
         # Every true result here is finite with a normal hi and lo by
         # construction (lo ~ result * 2**-53 stays above 2**-1022).

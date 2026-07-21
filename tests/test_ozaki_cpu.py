@@ -11,8 +11,7 @@ import mpmath
 import pytest
 import torch
 
-import torch_dd as dd
-from torch_dd import ozaki
+from torch_dd import core, ozaki
 
 from helpers import dd_to_mp, rand_dd
 
@@ -46,7 +45,7 @@ def _assert_within(c, refs, bounds):
 
 def _mat(rows, cols, gen, emin, emax):
     flat = rand_dd(rows * cols, gen, emin, emax, "cpu")
-    return dd.DD(flat.hi.reshape(rows, cols), flat.lo.reshape(rows, cols))
+    return core._DD(flat.hi.reshape(rows, cols), flat.lo.reshape(rows, cols))
 
 
 def test_accuracy_random():
@@ -67,14 +66,14 @@ def test_wider_range_than_int8_accepted():
     a[:, 0] = 1.0
     b = torch.full((k, 2), 2.0**-25, dtype=torch.float64)
     b[-1, :] = 1.0
-    x = dd.from_tensor(a)
-    y = dd.from_tensor(b)
+    x = core.from_tensor(a)
+    y = core.from_tensor(b)
     c = ozaki.mm(x, y)
     refs, bounds = _refs_bounds(x, y, 2, k, 2)
     _assert_within(c, refs, bounds)
     if torch.cuda.is_available() and ozaki.is_available():
         with pytest.raises(ValueError):
-            ozaki.mm(dd.from_tensor(a.cuda()), dd.from_tensor(b.cuda()))
+            ozaki.mm(core.from_tensor(a.cuda()), core.from_tensor(b.cuda()))
 
 
 def test_extreme_range_rejected():
@@ -89,7 +88,7 @@ def test_extreme_range_rejected():
 def test_dd_tail_preserved():
     n = 24
     one = torch.ones(n, n, dtype=torch.float64)
-    a = dd.from_hilo(one, torch.full_like(one, 2.0**-60))
+    a = core.from_hilo(one, torch.full_like(one, 2.0**-60))
     c = ozaki.mm(a, a)
     ref = n * (1 + mpmath.mpf(2) ** -60) ** 2
     for v in dd_to_mp(c):
@@ -100,7 +99,7 @@ def test_small_integers_exact():
     gen = torch.Generator().manual_seed(123)
     a_i = torch.randint(-50, 51, (20, 40), generator=gen).double()
     b_i = torch.randint(-50, 51, (40, 20), generator=gen).double()
-    c = ozaki.mm(dd.from_tensor(a_i), dd.from_tensor(b_i))
+    c = ozaki.mm(core.from_tensor(a_i), core.from_tensor(b_i))
     ref = a_i.long() @ b_i.long()
     assert (c.hi.long() == ref).all()
     assert (c.lo == 0).all()
@@ -121,24 +120,24 @@ def test_zero_rows_and_large_k():
 
 
 def test_core_mm_routes_on_cpu():
-    # Above the CPU work threshold (2**26) dd.mm must route through the
+    # Above the CPU work threshold (2**26) core.mm must route through the
     # DGEMM path and still satisfy the contract.
     gen = torch.Generator().manual_seed(125)
     a = _mat(512, 512, gen, -10, 10)
     b = _mat(512, 512, gen, -10, 10)
     assert ozaki.should_use(a, b)
-    c_routed = dd.mm(a, b)
+    c_routed = core.mm(a, b)
     prev = ozaki.is_enabled()
     ozaki.enable(False)
     try:
-        c_kernel = dd.mm(a, b)
+        c_kernel = core.mm(a, b)
     finally:
         ozaki.enable(prev)
-    a_sub = dd.DD(a.hi[:2], a.lo[:2])
-    b_sub = dd.DD(b.hi[:, :2].contiguous(), b.lo[:, :2].contiguous())
+    a_sub = core._DD(a.hi[:2], a.lo[:2])
+    b_sub = core._DD(b.hi[:, :2].contiguous(), b.lo[:, :2].contiguous())
     refs, bounds = _refs_bounds(a_sub, b_sub, 2, 512, 2)
     for c in (c_routed, c_kernel):
-        sub = dd.DD(c.hi[:2, :2], c.lo[:2, :2])
+        sub = core._DD(c.hi[:2, :2], c.lo[:2, :2])
         _assert_within(sub, refs, bounds)
 
 
@@ -168,7 +167,7 @@ def test_work_threshold_boundary():
 def test_router_respects_enable_flag():
     # 境界値/正常系: a work-eligible, well-conditioned pair routes only while
     # the Ozaki paths are enabled; enable(False) must make should_use refuse
-    # (so dd.mm uses the FP64 kernel) without touching the operands.
+    # (so core.mm uses the FP64 kernel) without touching the operands.
     gen = torch.Generator().manual_seed(127)
     a = _mat(512, 512, gen, -5, 5)
     b = _mat(512, 512, gen, -5, 5)
@@ -184,7 +183,7 @@ def test_router_respects_enable_flag():
 
 def test_router_nonfinite_falls_back():
     # 異常系: above the work threshold, a single non-finite entry must make the
-    # router refuse (finiteness sync) so dd.mm falls back to the FP64 kernel,
+    # router refuse (finiteness sync) so core.mm falls back to the FP64 kernel,
     # which propagates inf/nan and stays finite on the clean rows.
     gen = torch.Generator().manual_seed(128)
     a = _mat(512, 512, gen, -5, 5)
@@ -192,7 +191,7 @@ def test_router_nonfinite_falls_back():
     assert ozaki.should_use(a, b)
     a.hi[0, 0] = float("nan")
     assert not ozaki.should_use(a, b)
-    c = dd.mm(a, b)  # routed to the FP64 kernel
+    c = core.mm(a, b)  # routed to the FP64 kernel
     assert (~torch.isfinite(c.hi[0])).any()
     assert torch.isfinite(c.hi[1:]).all()
 

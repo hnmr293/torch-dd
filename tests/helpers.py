@@ -3,7 +3,7 @@
 import torch
 from mpmath import mp, mpf
 
-from torch_dd import from_hilo
+from torch_dd.core import from_hilo
 
 # 256 bits is far beyond the ~106-bit double-double significand, so a single
 # reference operation at this precision is effectively exact for our purposes.

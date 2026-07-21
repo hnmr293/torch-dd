@@ -11,8 +11,7 @@ import mpmath
 import pytest
 import torch
 
-import torch_dd as dd
-from torch_dd import ozaki
+from torch_dd import core, ozaki
 
 from helpers import dd_to_mp, rand_dd
 
@@ -52,7 +51,7 @@ def _rows(x):
 
 def _rand_mat(rows, cols, gen, emin, emax, seed_shift=0):
     flat = rand_dd(rows * cols, gen, emin, emax, "cuda")
-    return dd.DD(flat.hi.reshape(rows, cols), flat.lo.reshape(rows, cols))
+    return core._DD(flat.hi.reshape(rows, cols), flat.lo.reshape(rows, cols))
 
 
 def test_accuracy_random():
@@ -103,7 +102,7 @@ def test_wide_dynamic_range_rejected():
     assert not ozaki.should_use(a, b)
     with pytest.raises(ValueError):
         ozaki.mm(a, b)
-    c = dd.mm(a, b)  # routed: must go through the FP64 kernel and succeed
+    c = core.mm(a, b)  # routed: must go through the FP64 kernel and succeed
     assert torch.isfinite(c.hi).all()
 
 
@@ -112,7 +111,7 @@ def test_dd_tail_preserved():
     # float64 resolution, proving the full 106-bit path works.
     n = 24
     one = torch.ones(n, n, dtype=torch.float64, device="cuda")
-    a = dd.from_hilo(one, torch.full_like(one, 2.0**-60))
+    a = core.from_hilo(one, torch.full_like(one, 2.0**-60))
     c = ozaki.mm(a, a)
     ref = n * (1 + mpmath.mpf(2) ** -60) ** 2
     vals = dd_to_mp(c)
@@ -126,7 +125,7 @@ def test_small_integers_exact():
     gen = torch.Generator().manual_seed(102)
     a_i = torch.randint(-50, 51, (20, 40), generator=gen).double().cuda()
     b_i = torch.randint(-50, 51, (40, 20), generator=gen).double().cuda()
-    c = ozaki.mm(dd.from_tensor(a_i), dd.from_tensor(b_i))
+    c = ozaki.mm(core.from_tensor(a_i), core.from_tensor(b_i))
     ref = a_i.cpu().long() @ b_i.cpu().long()
     assert (c.hi.cpu().long() == ref).all()
     assert (c.lo == 0).all()
@@ -169,18 +168,18 @@ def test_core_mm_routes_and_falls_back():
     b = _rand_mat(512, 256, gen, -10, 10)
     # Both the routed (default) and forced-kernel results must satisfy the
     # accuracy contract on a sample of entries.
-    c_routed = dd.mm(a, b)
+    c_routed = core.mm(a, b)
     prev = ozaki.is_enabled()
     ozaki.enable(False)
     try:
-        c_kernel = dd.mm(a, b)
+        c_kernel = core.mm(a, b)
     finally:
         ozaki.enable(prev)
-    a_sub = dd.DD(a.hi[:2], a.lo[:2])
-    b_sub = dd.DD(b.hi[:, :2].contiguous(), b.lo[:, :2].contiguous())
+    a_sub = core._DD(a.hi[:2], a.lo[:2])
+    b_sub = core._DD(b.hi[:, :2].contiguous(), b.lo[:, :2].contiguous())
     refs, bounds = _mm_refs_and_bounds(a_sub, b_sub, 2, 512, 2)
     for c in (c_routed, c_kernel):
-        sub = dd.DD(c.hi[:2, :2], c.lo[:2, :2])
+        sub = core._DD(c.hi[:2, :2], c.lo[:2, :2])
         _assert_mm_within(sub, refs, bounds)
 
 
@@ -195,10 +194,10 @@ def test_row_count_not_multiple_of_32():
     b = _rand_mat(784, 128, gen, -3, 3)
     c = ozaki.mm(a, b)
     assert c.hi.shape == (272, 128)
-    a_sub = dd.DD(a.hi[:3], a.lo[:3])
-    b_sub = dd.DD(b.hi[:, :3].contiguous(), b.lo[:, :3].contiguous())
+    a_sub = core._DD(a.hi[:3], a.lo[:3])
+    b_sub = core._DD(b.hi[:, :3].contiguous(), b.lo[:, :3].contiguous())
     refs, bounds = _mm_refs_and_bounds(a_sub, b_sub, 3, 784, 3)
-    _assert_mm_within(dd.DD(c.hi[:3, :3], c.lo[:3, :3]), refs, bounds)
+    _assert_mm_within(core._DD(c.hi[:3, :3], c.lo[:3, :3]), refs, bounds)
 
 
 def test_core_mm_falls_back_on_int_mm_runtime_error(monkeypatch):
@@ -218,10 +217,10 @@ def test_core_mm_falls_back_on_int_mm_runtime_error(monkeypatch):
 
     monkeypatch.setattr(ozaki_mod, "mm", boom)
     c = core.mm(a, b)  # must not raise
-    a_sub = dd.DD(a.hi[:2], a.lo[:2])
-    b_sub = dd.DD(b.hi[:, :2].contiguous(), b.lo[:, :2].contiguous())
+    a_sub = core._DD(a.hi[:2], a.lo[:2])
+    b_sub = core._DD(b.hi[:, :2].contiguous(), b.lo[:, :2].contiguous())
     refs, bounds = _mm_refs_and_bounds(a_sub, b_sub, 2, 512, 2)
-    _assert_mm_within(dd.DD(c.hi[:2, :2], c.lo[:2, :2]), refs, bounds)
+    _assert_mm_within(core._DD(c.hi[:2, :2], c.lo[:2, :2]), refs, bounds)
 
 
 def test_nonfinite_falls_back_to_kernel():
@@ -231,7 +230,7 @@ def test_nonfinite_falls_back_to_kernel():
     a = _rand_mat(256, 512, gen, -5, 5)
     b = _rand_mat(512, 256, gen, -5, 5)
     a.hi[0, 0] = float("inf")
-    c = dd.mm(a, b)
+    c = core.mm(a, b)
     assert torch.isinf(c.hi[0]).any() or torch.isnan(c.hi[0]).any()
     assert torch.isfinite(c.hi[1:]).all()
 
@@ -263,8 +262,8 @@ def test_k_exceeds_int32_limit_rejected():
     assert ozaki._MAX_K == (1 << 31) >> 12
     k = ozaki._MAX_K + 1
     one = torch.ones(1, k, dtype=torch.float64, device="cuda")
-    a = dd.from_tensor(one)
-    b = dd.from_tensor(one.t().contiguous())
+    a = core.from_tensor(one)
+    b = core.from_tensor(one.t().contiguous())
     assert not ozaki.should_use(a, b)
     with pytest.raises(ValueError):
         ozaki.mm(a, b)

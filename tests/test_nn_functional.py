@@ -11,8 +11,7 @@ import pytest
 import torch
 import torch.nn.functional as F
 
-import torch_dd as dd
-from torch_dd import DDTensor
+from torch_dd import DDTensor, core
 
 from helpers import dd_to_mp
 
@@ -28,12 +27,12 @@ def _leaf(shape, seed, device, lo=-3.0, hi=3.0):
         n *= s
     u = torch.rand(n, generator=gen, dtype=torch.float64) * (hi - lo) + lo
     tail = u * (torch.rand(n, generator=gen, dtype=torch.float64) - 0.5) * 2.0**-52
-    pair = dd.from_hilo(u.to(device), tail.to(device))
+    pair = core.from_hilo(u.to(device), tail.to(device))
     return DDTensor(pair.hi.reshape(shape), pair.lo.reshape(shape))
 
 
 def _mp(t: DDTensor):
-    return dd_to_mp(dd.DD(t.hi, t.lo))
+    return dd_to_mp(core._DD(t.hi, t.lo))
 
 
 def _assert_close(t: DDTensor, refs, tol=TOL):
@@ -60,7 +59,7 @@ def _dd_from(his, los=None, device="cpu"):
         lo = torch.zeros_like(hi)
     else:
         lo = torch.tensor([float(x) for x in los], dtype=torch.float64)
-    pair = dd.from_hilo(hi.to(device), lo.to(device))
+    pair = core.from_hilo(hi.to(device), lo.to(device))
     return DDTensor(pair.hi, pair.lo)
 
 
@@ -311,7 +310,7 @@ def test_tanhshrink(device):
     # ~2**-103 absolute error by ~3/x**2, so tiny arguments cannot meet a
     # flat relative tolerance. Test away from zero and scale the bound.
     vals = [0.5, 1.2, -2.0, 3.0, -0.4]
-    x = dd.from_tensor(torch.tensor(vals, dtype=torch.float64, device=device))
+    x = core.from_tensor(torch.tensor(vals, dtype=torch.float64, device=device))
     xt = DDTensor(x.hi, x.lo)
     r = F.tanhshrink(xt)
     for v, got in zip(vals, _mp(r)):
@@ -646,7 +645,7 @@ def test_dropout(device):
     # Training mode: each element is either exactly 0 or exactly x/(1-p),
     # with the same mask applied to hi and lo.
     r = F.dropout(x, p=0.5, training=True)
-    scaled = dd.mul_d(dd.DD(x.hi, x.lo), torch.full_like(x.hi, 2.0))
+    scaled = core.mul_d(core._DD(x.hi, x.lo), torch.full_like(x.hi, 2.0))
     zero = r.hi == 0
     # x is drawn from [1, 2] so scaled.hi is never 0: hi==0 iff dropped.
     assert (x.hi != 0).all()
