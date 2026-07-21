@@ -73,9 +73,15 @@ def _conv2d_ref(x, w, b, shape_x, shape_w, stride, pad, dil, groups):
                         c = g * cing + ci
                         for ky in range(kh):
                             for kx in range(kw):
-                                acc += xv(
-                                    ni, c, oy * sh - ph + ky * dh, ox * sw - pw + kx * dw
-                                ) * w[((co * cing + ci) * kh + ky) * kw + kx]
+                                acc += (
+                                    xv(
+                                        ni,
+                                        c,
+                                        oy * sh - ph + ky * dh,
+                                        ox * sw - pw + kx * dw,
+                                    )
+                                    * w[((co * cing + ci) * kh + ky) * kw + kx]
+                                )
                     refs.append(acc)
     return refs, (oh, ow)
 
@@ -313,8 +319,16 @@ def test_conv_transpose_asymmetric_and_groups(device):
         x, w, b, stride=(2, 1), padding=(1, 2), output_padding=(1, 0), dilation=(1, 2)
     )
     refs, out_sp = _conv_transpose_ref(
-        _mp(x), _mp(w), _mp(b), (1, 2, 4, 3), (2, 3, 2, 4),
-        (2, 1), (1, 2), (1, 0), (1, 2), 1,
+        _mp(x),
+        _mp(w),
+        _mp(b),
+        (1, 2, 4, 3),
+        (2, 3, 2, 4),
+        (2, 1),
+        (1, 2),
+        (1, 0),
+        (1, 2),
+        1,
     )
     assert tuple(r.shape) == (1, 3, *out_sp)
     _assert_close(r, refs)
@@ -325,8 +339,16 @@ def test_conv_transpose_asymmetric_and_groups(device):
     wg = _leaf((4, 2, 3, 3), 3114, device)  # groups=2 -> cout = 2*2 = 4
     r = F.conv_transpose2d(xg, wg, None, stride=2, groups=2)
     refs, out_sp = _conv_transpose_ref(
-        _mp(xg), _mp(wg), None, (1, 4, 3, 3), (4, 2, 3, 3),
-        (2, 2), (0, 0), (0, 0), (1, 1), 2,
+        _mp(xg),
+        _mp(wg),
+        None,
+        (1, 4, 3, 3),
+        (4, 2, 3, 3),
+        (2, 2),
+        (0, 0),
+        (0, 0),
+        (1, 1),
+        2,
     )
     assert tuple(r.shape) == (1, 4, *out_sp)
     _assert_close(r, refs)
@@ -339,8 +361,16 @@ def test_conv_transpose1d_3d(device):
     b = _leaf((3,), 3122, device)
     r = F.conv_transpose1d(x, w, b, stride=2, padding=1)
     refs, out_sp = _conv_transpose_ref(
-        _mp(x), _mp(w), _mp(b), (1, 2, 5), (2, 3, 3),
-        (2,), (1,), (0,), (1,), 1,
+        _mp(x),
+        _mp(w),
+        _mp(b),
+        (1, 2, 5),
+        (2, 3, 3),
+        (2,),
+        (1,),
+        (0,),
+        (1,),
+        1,
     )
     assert tuple(r.shape) == (1, 3, *out_sp)
     _assert_close(r, refs)
@@ -350,8 +380,16 @@ def test_conv_transpose1d_3d(device):
     w3 = _leaf((2, 1, 2, 2, 3), 3124, device)  # (Cin, Cout, kd, kh, kw)
     r = F.conv_transpose3d(x3, w3, None, stride=(2, 1, 2), output_padding=(1, 0, 0))
     refs, out_sp = _conv_transpose_ref(
-        _mp(x3), _mp(w3), None, (1, 2, 3, 3, 2), (2, 1, 2, 2, 3),
-        (2, 1, 2), (0, 0, 0), (1, 0, 0), (1, 1, 1), 1,
+        _mp(x3),
+        _mp(w3),
+        None,
+        (1, 2, 3, 3, 2),
+        (2, 1, 2, 2, 3),
+        (2, 1, 2),
+        (0, 0, 0),
+        (1, 0, 0),
+        (1, 1, 1),
+        1,
     )
     assert tuple(r.shape) == (1, 1, *out_sp)
     _assert_close(r, refs)
@@ -416,7 +454,9 @@ def test_avg_pool(device):
                 for kd in range(2):
                     for ky in range(2):
                         for kx in range(2):
-                            acc += xm3[((od * 2 + kd) * 4 + oy * 2 + ky) * 4 + ox * 2 + kx]
+                            acc += xm3[
+                                ((od * 2 + kd) * 4 + oy * 2 + ky) * 4 + ox * 2 + kx
+                            ]
                 refs.append(acc / 8)
     _assert_close(r, refs)
 
@@ -485,15 +525,15 @@ def test_adaptive_avg_pool(device):
                 xs = (ox * 5) // 2
                 xe = -(-((ox + 1) * 5) // 2)
                 vals = [
-                    xm[(c * 7 + y) * 5 + xx] for y in range(ys, ye) for xx in range(xs, xe)
+                    xm[(c * 7 + y) * 5 + xx]
+                    for y in range(ys, ye)
+                    for xx in range(xs, xe)
                 ]
                 refs.append(sum(vals, mpmath.mpf(0)) / len(vals))
     _assert_close(r, refs)
     # Global pooling (1, 1) is the mean.
     r = F.adaptive_avg_pool2d(x, 1)
-    refs = [
-        sum(xm[c * 35 : (c + 1) * 35], mpmath.mpf(0)) / 35 for c in range(2)
-    ]
+    refs = [sum(xm[c * 35 : (c + 1) * 35], mpmath.mpf(0)) / 35 for c in range(2)]
     _assert_close(r, refs)
 
     # 境界値: output larger than a factor of the input so adaptive windows
@@ -524,7 +564,9 @@ def test_adaptive_avg_pool(device):
         for o in range(3):
             s = (o * 8) // 3
             e = -(-((o + 1) * 8) // 3)
-            refs.append(sum((xm1[c * 8 + i] for i in range(s, e)), mpmath.mpf(0)) / (e - s))
+            refs.append(
+                sum((xm1[c * 8 + i] for i in range(s, e)), mpmath.mpf(0)) / (e - s)
+            )
     _assert_close(r, refs)
 
     x3 = _leaf((1, 1, 4, 5, 6), 3231, device)
@@ -578,7 +620,9 @@ def test_max_pool(device):
     r1 = F.max_pool1d(x1, 3)
     xm1 = _mp(x1)
     refs1 = [
-        max(xm1[c * 9 + o * 3 + k] for k in range(3)) for c in range(2) for o in range(3)
+        max(xm1[c * 9 + o * 3 + k] for k in range(3))
+        for c in range(2)
+        for o in range(3)
     ]
     _assert_close(r1, refs1)
 
@@ -781,7 +825,9 @@ def test_conv_tbc(device):
                     src = t - 1 + k
                     if 0 <= src < 6:
                         for ci in range(3):
-                            acc += xm[(src * 2 + n) * 3 + ci] * wm[(k * 3 + ci) * 4 + co]
+                            acc += (
+                                xm[(src * 2 + n) * 3 + ci] * wm[(k * 3 + ci) * 4 + co]
+                            )
                 refs.append(acc)
     _assert_close(r, refs)
 
@@ -847,12 +893,20 @@ def test_avg_pool_ceil_asymmetric(device):
     ow = _pool_out(iw, kw, sw, pw, True)
     for include in (True, False):
         r = F.avg_pool2d(
-            x, (kh, kw), stride=(sh, sw), padding=(ph, pw),
-            ceil_mode=True, count_include_pad=include,
+            x,
+            (kh, kw),
+            stride=(sh, sw),
+            padding=(ph, pw),
+            ceil_mode=True,
+            count_include_pad=include,
         )
         ref_shape = F.avg_pool2d(
-            x.hi, (kh, kw), stride=(sh, sw), padding=(ph, pw),
-            ceil_mode=True, count_include_pad=include,
+            x.hi,
+            (kh, kw),
+            stride=(sh, sw),
+            padding=(ph, pw),
+            ceil_mode=True,
+            count_include_pad=include,
         ).shape
         assert tuple(r.shape) == tuple(ref_shape) == (1, 2, oh, ow)
         refs = []
@@ -909,7 +963,9 @@ def test_max_pool_ceil_mode(device):
 def test_avg_pool3d_ceil_and_1d(device):
     x3 = _leaf((1, 1, 5, 4, 4), 360, device)
     r = F.avg_pool3d(x3, 2, stride=2, ceil_mode=True)
-    assert tuple(r.shape) == tuple(F.avg_pool3d(x3.hi, 2, stride=2, ceil_mode=True).shape)
+    assert tuple(r.shape) == tuple(
+        F.avg_pool3d(x3.hi, 2, stride=2, ceil_mode=True).shape
+    )
     xm = _mp(x3)
     refs = []
     for od in range(3):
@@ -933,7 +989,9 @@ def test_avg_pool3d_ceil_and_1d(device):
     refs = []
     for c in range(2):
         for o in range(_pool_out(7, 3, 2, 0, True)):
-            refs.append(max(xm1[c * 7 + o * 2 + kk] for kk in range(3) if o * 2 + kk < 7))
+            refs.append(
+                max(xm1[c * 7 + o * 2 + kk] for kk in range(3) if o * 2 + kk < 7)
+            )
     _assert_close(r, refs)
 
 
@@ -982,13 +1040,19 @@ def test_div_rounding_boundary(device):
     # the integer while the DD value sits just above/below it.
     # Choose b = 4 (exact), and a values whose exact quotient is integer +- eps.
     # a = 12 + delta, b = 4 -> quotient 3 + delta/4.
-    hi_a = torch.tensor([12.0, 12.0, -12.0, -12.0, 20.0, 20.0],
-                        dtype=torch.float64, device=device)
-    lo_a = torch.tensor([1e-18, -1e-18, 1e-18, -1e-18, 3e-18, -3e-18],
-                        dtype=torch.float64, device=device)
+    hi_a = torch.tensor(
+        [12.0, 12.0, -12.0, -12.0, 20.0, 20.0], dtype=torch.float64, device=device
+    )
+    lo_a = torch.tensor(
+        [1e-18, -1e-18, 1e-18, -1e-18, 3e-18, -3e-18],
+        dtype=torch.float64,
+        device=device,
+    )
     a = DDTensor(hi_a, lo_a)
-    b = DDTensor(torch.full((6,), 4.0, dtype=torch.float64, device=device),
-                 torch.zeros(6, dtype=torch.float64, device=device))
+    b = DDTensor(
+        torch.full((6,), 4.0, dtype=torch.float64, device=device),
+        torch.zeros(6, dtype=torch.float64, device=device),
+    )
     am, bm = _mp(a), _mp(b)
     r = torch.div(a, b, rounding_mode="floor")
     refs = [mpmath.floor(u / v) for u, v in zip(am, bm)]
@@ -1006,10 +1070,14 @@ def test_div_rounding_boundary(device):
 def test_floor_ceil_trunc_round(device):
     # Values whose lo component decides the result: hi is an exact integer
     # or half-integer and lo pushes across the boundary.
-    hi = torch.tensor([2.0, 2.0, -3.0, 2.5, 3.5, -2.5, 1.3, -1.7],
-                      dtype=torch.float64, device=device)
-    lo = torch.tensor([2e-20, -2e-20, -1e-20, 1e-20, -1e-20, -1e-20, 0.0, 0.0],
-                      dtype=torch.float64, device=device)
+    hi = torch.tensor(
+        [2.0, 2.0, -3.0, 2.5, 3.5, -2.5, 1.3, -1.7], dtype=torch.float64, device=device
+    )
+    lo = torch.tensor(
+        [2e-20, -2e-20, -1e-20, 1e-20, -1e-20, -1e-20, 0.0, 0.0],
+        dtype=torch.float64,
+        device=device,
+    )
     x = DDTensor(hi, lo)
     xm = _mp(x)
     for fn, ref_fn in [
@@ -1034,25 +1102,49 @@ def test_floor_ceil_trunc_round_lo_boundaries(device):
     #  - zero with signed lo (trunc's sign rule keys off hi==0 & lo>=0).
     hi = torch.tensor(
         [
-            5.0, 5.0, 5.0,      # integer hi with lo +, -, 0
-            -5.0, -5.0, -5.0,   # negative integer hi with lo +, -, 0
-            0.0, 0.0, 0.0,      # zero with lo +, -, 0
-            4.5, 4.5, 4.5,      # even-side half: 4.5 -> half-even base 4
-            5.5, 5.5, 5.5,      # odd-side half: 5.5 -> half-even base 6
-            -4.5, -4.5,         # negative half both lo signs
+            5.0,
+            5.0,
+            5.0,  # integer hi with lo +, -, 0
+            -5.0,
+            -5.0,
+            -5.0,  # negative integer hi with lo +, -, 0
+            0.0,
+            0.0,
+            0.0,  # zero with lo +, -, 0
+            4.5,
+            4.5,
+            4.5,  # even-side half: 4.5 -> half-even base 4
+            5.5,
+            5.5,
+            5.5,  # odd-side half: 5.5 -> half-even base 6
+            -4.5,
+            -4.5,  # negative half both lo signs
         ],
-        dtype=torch.float64, device=device,
+        dtype=torch.float64,
+        device=device,
     )
     lo = torch.tensor(
         [
-            3e-19, -3e-19, 0.0,
-            3e-19, -3e-19, 0.0,
-            3e-19, -3e-19, 0.0,
-            2e-19, -2e-19, 0.0,
-            2e-19, -2e-19, 0.0,
-            2e-19, -2e-19,
+            3e-19,
+            -3e-19,
+            0.0,
+            3e-19,
+            -3e-19,
+            0.0,
+            3e-19,
+            -3e-19,
+            0.0,
+            2e-19,
+            -2e-19,
+            0.0,
+            2e-19,
+            -2e-19,
+            0.0,
+            2e-19,
+            -2e-19,
         ],
-        dtype=torch.float64, device=device,
+        dtype=torch.float64,
+        device=device,
     )
     x = DDTensor(hi, lo)
     xm = _mp(x)
@@ -1069,12 +1161,23 @@ def test_floor_ceil_trunc_round_lo_boundaries(device):
     # neighbor; a nonzero lo breaks the tie strictly.
     r = torch.round(x)
     expected = [
-        5, 5, 5,        # integer stays put regardless of lo
-        -5, -5, -5,
-        0, 0, 0,
-        5, 4, 4,        # 4.5+eps -> 5 ; 4.5-eps -> 4 ; exact 4.5 -> even 4
-        6, 5, 6,        # 5.5+eps -> 6 ; 5.5-eps -> 5 ; exact 5.5 -> even 6
-        -4, -5,         # -4.5+eps -> -4 ; -4.5-eps -> -5
+        5,
+        5,
+        5,  # integer stays put regardless of lo
+        -5,
+        -5,
+        -5,
+        0,
+        0,
+        0,
+        5,
+        4,
+        4,  # 4.5+eps -> 5 ; 4.5-eps -> 4 ; exact 4.5 -> even 4
+        6,
+        5,
+        6,  # 5.5+eps -> 6 ; 5.5-eps -> 5 ; exact 5.5 -> even 6
+        -4,
+        -5,  # -4.5+eps -> -4 ; -4.5-eps -> -5
     ]
     for got, e, v in zip(_mp(r), expected, xm):
         assert got == e, (float(v), got, e)

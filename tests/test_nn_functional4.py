@@ -58,9 +58,7 @@ def test_scaled_dot_product_attention(device):
     mask = torch.rand(4, 6, generator=torch.Generator().manual_seed(403)) > 0.3
     mask = mask.to(device)
     r = F.scaled_dot_product_attention(q, k, v, attn_mask=mask)
-    _fidelity(
-        r, F.scaled_dot_product_attention(q.hi, k.hi, v.hi, attn_mask=mask)
-    )
+    _fidelity(r, F.scaled_dot_product_attention(q.hi, k.hi, v.hi, attn_mask=mask))
 
 
 def test_sdpa_dd_precision(device):
@@ -193,12 +191,36 @@ def test_multi_head_attention_forward(device):
     w_out = _leaf((e, e), 412, device)
     b_out = _leaf((e,), 413, device)
     r, weights = F.multi_head_attention_forward(
-        q, k, v, e, nh, w_in, b_in, None, None, False, 0.0, w_out, b_out,
+        q,
+        k,
+        v,
+        e,
+        nh,
+        w_in,
+        b_in,
+        None,
+        None,
+        False,
+        0.0,
+        w_out,
+        b_out,
         need_weights=True,
     )
     ref, ref_w = F.multi_head_attention_forward(
-        q.hi, k.hi, v.hi, e, nh, w_in.hi, b_in.hi, None, None, False, 0.0,
-        w_out.hi, b_out.hi, need_weights=True,
+        q.hi,
+        k.hi,
+        v.hi,
+        e,
+        nh,
+        w_in.hi,
+        b_in.hi,
+        None,
+        None,
+        False,
+        0.0,
+        w_out.hi,
+        b_out.hi,
+        need_weights=True,
     )
     _fidelity(r, ref)
     _fidelity(weights, ref_w)
@@ -274,7 +296,9 @@ def test_interpolate_boundary(device):
     # 2-D size-1 input, bilinear (align_corners=True broadcasts the pixel).
     xs2 = _leaf((1, 2, 1, 1), 426, device)
     r = F.interpolate(xs2, size=(3, 3), mode="bilinear", align_corners=True)
-    _fidelity(r, F.interpolate(xs2.hi, size=(3, 3), mode="bilinear", align_corners=True))
+    _fidelity(
+        r, F.interpolate(xs2.hi, size=(3, 3), mode="bilinear", align_corners=True)
+    )
     # Every output copies the one input pixel; the DD value must be exact.
     xm = _mp(xs2)
     for c in range(2):
@@ -650,9 +674,7 @@ def test_ctc_loss(device):
     lm = _mp(logp)
 
     def sample_logp(n, upto):
-        return [
-            [lm[(t * N + n) * C + c] for c in range(C)] for t in range(upto)
-        ]
+        return [[lm[(t * N + n) * C + c] for c in range(C)] for t in range(upto)]
 
     ref0 = _ctc_ref(sample_logp(0, 6), [1, 2, 3])
     ref1 = _ctc_ref(sample_logp(1, 5), [3, 1])

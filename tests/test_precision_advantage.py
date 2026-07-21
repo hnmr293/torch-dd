@@ -113,8 +113,12 @@ def test_subnormal_boundary_product(device):
     # operands have 28-bit significands, so the exact product needs 55 bits and
     # two_prod's error term is nonzero: DD recovers -2**-1054 exactly — a
     # subnormal, still far above the 2**-1074 floor, represented without loss.
-    a = torch.full((1,), (1.0 + 2.0**-27) * 2.0**-500, dtype=torch.float64, device=device)
-    b = torch.full((1,), (1.0 - 2.0**-27) * 2.0**-500, dtype=torch.float64, device=device)
+    a = torch.full(
+        (1,), (1.0 + 2.0**-27) * 2.0**-500, dtype=torch.float64, device=device
+    )
+    b = torch.full(
+        (1,), (1.0 - 2.0**-27) * 2.0**-500, dtype=torch.float64, device=device
+    )
     anchor = torch.full((1,), 2.0**-1000, dtype=torch.float64, device=device)
 
     f64 = a * b - anchor
@@ -138,8 +142,9 @@ def test_softmax_neg_inf_masking(device):
     probs = torch.softmax(xt, dim=1)
 
     with mpmath.workprec(256):
-        exps = [mpmath.exp(mpmath.mpf(v)) for v in
-                (1.0, 2.0, mpmath.mpf("-inf"), 0.5)]  # exp(-inf) = 0
+        exps = [
+            mpmath.exp(mpmath.mpf(v)) for v in (1.0, 2.0, mpmath.mpf("-inf"), 0.5)
+        ]  # exp(-inf) = 0
         total = sum(exps, mpmath.mpf(0))
         ref = [e / total for e in exps]
 

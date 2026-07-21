@@ -50,7 +50,12 @@ _UNARY = {
     "exp": (torch.exp, lambda v: mpmath.exp(v), (-5.0, 5.0), 2.0**-95),
     "log": (torch.log, lambda v: 1 / v, (0.1, 20.0), 2.0**-95),
     "sqrt": (torch.sqrt, lambda v: 1 / (2 * mpmath.sqrt(v)), (0.1, 50.0), 2.0**-95),
-    "rsqrt": (torch.rsqrt, lambda v: -mpmath.mpf(0.5) * v ** mpmath.mpf(-1.5), (0.1, 50.0), 2.0**-93),
+    "rsqrt": (
+        torch.rsqrt,
+        lambda v: -mpmath.mpf(0.5) * v ** mpmath.mpf(-1.5),
+        (0.1, 50.0),
+        2.0**-93,
+    ),
     "sin": (torch.sin, lambda v: mpmath.cos(v), (-6.0, 6.0), 2.0**-95),
     "cos": (torch.cos, lambda v: -mpmath.sin(v), (-6.0, 6.0), 2.0**-95),
     "tan": (torch.tan, lambda v: 1 + mpmath.tan(v) ** 2, (-1.2, 1.2), 2.0**-93),
@@ -152,9 +157,7 @@ def test_mm_reused_leaf_accumulates(device):
     b_hi = rand_f64_grid(p * q, gen).reshape(p, q)
     c_hi = rand_f64_grid(q * n, gen).reshape(q, n)
     A = DDTensor(a_hi.to(device), torch.zeros_like(a_hi).to(device))
-    B = DDTensor(
-        b_hi.to(device), torch.zeros_like(b_hi).to(device), requires_grad=True
-    )
+    B = DDTensor(b_hi.to(device), torch.zeros_like(b_hi).to(device), requires_grad=True)
     C = DDTensor(c_hi.to(device), torch.zeros_like(c_hi).to(device))
     ((A @ B).sum() + (B @ C).sum()).backward()
     # Reference: dB = A^T @ 1_{n x q} + 1_{p x n} @ C^T, in exact mpmath.
@@ -224,8 +227,12 @@ def test_mm_gradients_through_ozaki(device):
 
     def run():
         gen = torch.Generator().manual_seed(159)
-        a_hi = (torch.rand(512, 512, generator=gen, dtype=torch.float64) + 0.5).to(device)
-        b_hi = (torch.rand(512, 512, generator=gen, dtype=torch.float64) + 0.5).to(device)
+        a_hi = (torch.rand(512, 512, generator=gen, dtype=torch.float64) + 0.5).to(
+            device
+        )
+        b_hi = (torch.rand(512, 512, generator=gen, dtype=torch.float64) + 0.5).to(
+            device
+        )
         a = DDTensor(a_hi, torch.zeros_like(a_hi), requires_grad=True)
         b = DDTensor(b_hi, torch.zeros_like(b_hi), requires_grad=True)
         (a @ b).sum().backward()

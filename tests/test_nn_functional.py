@@ -102,7 +102,10 @@ _SELU_SCALE = 1.0507009873554804934193349852946
 
 _ELEMENTWISE = {
     "relu": (lambda t: F.relu(t), lambda v: v if v > 0 else mpmath.mpf(0)),
-    "relu6": (lambda t: F.relu6(t), lambda v: min(max(v, mpmath.mpf(0)), mpmath.mpf(6))),
+    "relu6": (
+        lambda t: F.relu6(t),
+        lambda v: min(max(v, mpmath.mpf(0)), mpmath.mpf(6)),
+    ),
     "leaky_relu": (
         lambda t: F.leaky_relu(t, 0.25),
         lambda v: v if v > 0 else mpmath.mpf(0.25) * v,
@@ -121,7 +124,11 @@ _ELEMENTWISE = {
     ),
     "softshrink": (
         lambda t: F.softshrink(t, 0.5),
-        lambda v: v - mpmath.mpf(0.5) if v > 0.5 else (v + mpmath.mpf(0.5) if v < -0.5 else mpmath.mpf(0)),
+        lambda v: (
+            v - mpmath.mpf(0.5)
+            if v > 0.5
+            else (v + mpmath.mpf(0.5) if v < -0.5 else mpmath.mpf(0))
+        ),
     ),
     "softsign": (lambda t: F.softsign(t), lambda v: v / (1 + abs(v))),
     "sigmoid": (lambda t: torch.sigmoid(t), _sigmoid),
@@ -134,7 +141,9 @@ _ELEMENTWISE = {
     ),
     "celu": (
         lambda t: F.celu(t, alpha=1.5),
-        lambda v: v if v > 0 else mpmath.mpf(1.5) * (mpmath.exp(v / mpmath.mpf(1.5)) - 1),
+        lambda v: (
+            v if v > 0 else mpmath.mpf(1.5) * (mpmath.exp(v / mpmath.mpf(1.5)) - 1)
+        ),
     ),
     "selu": (
         lambda t: F.selu(t),
@@ -154,7 +163,12 @@ _ELEMENTWISE = {
         lambda t: F.gelu(t, approximate="tanh"),
         lambda v: mpmath.mpf(0.5)
         * v
-        * (1 + mpmath.tanh(mpmath.mpf(_SQRT_2_OVER_PI) * (v + mpmath.mpf(0.044715) * v**3))),
+        * (
+            1
+            + mpmath.tanh(
+                mpmath.mpf(_SQRT_2_OVER_PI) * (v + mpmath.mpf(0.044715) * v**3)
+            )
+        ),
     ),
 }
 
@@ -214,9 +228,11 @@ _KINK_CASES = {
     ),
     "softshrink": (
         lambda t: F.softshrink(t, 0.5),
-        lambda v: v - mpmath.mpf(0.5)
-        if v > 0.5
-        else (v + mpmath.mpf(0.5) if v < -0.5 else mpmath.mpf(0)),
+        lambda v: (
+            v - mpmath.mpf(0.5)
+            if v > 0.5
+            else (v + mpmath.mpf(0.5) if v < -0.5 else mpmath.mpf(0))
+        ),
         _pts(-0.5, 0.5),
     ),
     "hardsigmoid": (
@@ -242,7 +258,9 @@ _KINK_CASES = {
     ),
     "celu": (
         lambda t: F.celu(t, alpha=1.5),
-        lambda v: v if v > 0 else mpmath.mpf(1.5) * (mpmath.exp(v / mpmath.mpf(1.5)) - 1),
+        lambda v: (
+            v if v > 0 else mpmath.mpf(1.5) * (mpmath.exp(v / mpmath.mpf(1.5)) - 1)
+        ),
         [(0.0, 0.0), (-0.5, -0.5 * 2.0**-54), (0.5, 0.5 * 2.0**-54)],
     ),
     "selu": (
@@ -336,7 +354,10 @@ def test_softplus_beta(device):
     beta = 2.5
     x = _leaf((16,), 220, device, -2.0, 3.0)
     r = F.softplus(x, beta=beta, threshold=20.0)
-    refs = [mpmath.log(1 + mpmath.exp(mpmath.mpf(beta) * v)) / mpmath.mpf(beta) for v in _mp(x)]
+    refs = [
+        mpmath.log(1 + mpmath.exp(mpmath.mpf(beta) * v)) / mpmath.mpf(beta)
+        for v in _mp(x)
+    ]
     _assert_close(r, refs)
 
 
@@ -441,9 +462,18 @@ def _masked_softmax_input(device):
     """
     ninf = float("-inf")
     his = [
-        0.5, -1.0, 2.0, 0.25,       # finite
-        1.0, ninf, -0.5, ninf,      # two masked
-        ninf, ninf, ninf, ninf,     # fully masked
+        0.5,
+        -1.0,
+        2.0,
+        0.25,  # finite
+        1.0,
+        ninf,
+        -0.5,
+        ninf,  # two masked
+        ninf,
+        ninf,
+        ninf,
+        ninf,  # fully masked
     ]
     los = [0.0 if h == ninf else h * 2.0**-54 for h in his]
     hi = torch.tensor(his, dtype=torch.float64, device=device).reshape(3, 4)
@@ -464,14 +494,15 @@ def test_softmax_masked_neg_inf(device):
     def row_softmax(vals):
         finite = [v for v in vals if v != mpmath.mpf("-inf")]
         m = max(finite)
-        exps = [mpmath.exp(v - m) if v != mpmath.mpf("-inf") else mpmath.mpf(0) for v in vals]
+        exps = [
+            mpmath.exp(v - m) if v != mpmath.mpf("-inf") else mpmath.mpf(0)
+            for v in vals
+        ]
         s = sum(exps, mpmath.mpf(0))
         return [e / s for e in exps]
 
     # Row 0: fully finite proper softmax.
-    _assert_close(
-        DDTensor(r.hi[0], r.lo[0]), row_softmax(xm[0:4])
-    )
+    _assert_close(DDTensor(r.hi[0], r.lo[0]), row_softmax(xm[0:4]))
     # Row 1: masked slots are EXACTLY zero (both words), the rest a softmax
     # over the two finite entries.
     ref1 = row_softmax(xm[4:8])
@@ -499,7 +530,9 @@ def test_log_softmax_masked_neg_inf(device):
         s = sum(mpmath.exp(v - m) for v in finite)
         out = []
         for v in vals:
-            out.append(mpmath.mpf("-inf") if v == mpmath.mpf("-inf") else v - m - mpmath.log(s))
+            out.append(
+                mpmath.mpf("-inf") if v == mpmath.mpf("-inf") else v - m - mpmath.log(s)
+            )
         return out
 
     ref1 = row_logsm(xm[4:8])
@@ -688,9 +721,7 @@ def test_erfc_large_underflow(device):
 def test_gelu_exact(device):
     x = _leaf((32,), 181, device)
     r = F.gelu(x)
-    refs = [
-        mpmath.mpf(0.5) * v * (1 + mpmath.erf(v / mpmath.sqrt(2))) for v in _mp(x)
-    ]
+    refs = [mpmath.mpf(0.5) * v * (1 + mpmath.erf(v / mpmath.sqrt(2))) for v in _mp(x)]
     _assert_close(r, refs, 2.0**-97)
 
 
@@ -739,12 +770,8 @@ def test_clamp_boundary(device):
         torch.clamp(x, lo_b, hi_b),
         [min(max(v, mpmath.mpf(lo_b)), mpmath.mpf(hi_b)) for v in xm],
     )
-    _assert_close(
-        torch.clamp(x, min=lo_b), [max(v, mpmath.mpf(lo_b)) for v in xm]
-    )
-    _assert_close(
-        torch.clamp(x, max=hi_b), [min(v, mpmath.mpf(hi_b)) for v in xm]
-    )
+    _assert_close(torch.clamp(x, min=lo_b), [max(v, mpmath.mpf(lo_b)) for v in xm])
+    _assert_close(torch.clamp(x, max=hi_b), [min(v, mpmath.mpf(hi_b)) for v in xm])
     # When kept vs clamped to the bound, the clamped result must be the exact
     # bound (lo == 0). Point index 2 is (hi_b bound + positive lo) -> clamps.
     r = torch.clamp(x, lo_b, hi_b)
@@ -787,7 +814,8 @@ def test_batch_norm_eval(device):
             for k in range(5):
                 v = xm[i * 20 + c * 5 + k]
                 refs.append(
-                    (v - rmm[c]) / mpmath.sqrt(rvm[c] + mpmath.mpf(1e-5)) * wm[c] + bm[c]
+                    (v - rmm[c]) / mpmath.sqrt(rvm[c] + mpmath.mpf(1e-5)) * wm[c]
+                    + bm[c]
                 )
     _assert_close(r, refs, 2.0**-90)
 
@@ -824,7 +852,9 @@ def test_group_norm(device):
     out_refs = [None] * 24
     for n in range(2):
         for g in range(2):
-            vals = [xm[n * 12 + (g * 2 + cc) * 3 + k] for cc in range(2) for k in range(3)]
+            vals = [
+                xm[n * 12 + (g * 2 + cc) * 3 + k] for cc in range(2) for k in range(3)
+            ]
             mu = sum(vals, mpmath.mpf(0)) / 6
             var = sum((v - mu) ** 2 for v in vals) / 6
             rstd = 1 / mpmath.sqrt(var + mpmath.mpf(1e-5))
@@ -873,7 +903,9 @@ def test_smooth_l1_and_huber(device):
     _assert_close(F.huber_loss(x, y, reduction="none"), hub)
     # Missing reduction: huber sum (parity with smooth_l1 mean/sum coverage).
     _assert_close(F.huber_loss(x, y, reduction="sum"), [sum(hub, mpmath.mpf(0))])
-    _assert_close(F.l1_loss(x, y, reduction="sum"), [sum(abs(a - b) for a, b in zip(xm, ym))])
+    _assert_close(
+        F.l1_loss(x, y, reduction="sum"), [sum(abs(a - b) for a, b in zip(xm, ym))]
+    )
 
 
 def test_smooth_l1_huber_boundary(device):
@@ -931,7 +963,11 @@ def test_bce_reductions(device):
     terms = [
         -(tv * mpmath.log(v) + (1 - tv) * mpmath.log(1 - v)) for v, tv in zip(xm, tm)
     ]
-    _assert_close(F.binary_cross_entropy(x, t, reduction="sum"), [sum(terms, mpmath.mpf(0))], 2.0**-90)
+    _assert_close(
+        F.binary_cross_entropy(x, t, reduction="sum"),
+        [sum(terms, mpmath.mpf(0))],
+        2.0**-90,
+    )
     _assert_close(
         F.binary_cross_entropy(x, t, reduction="mean"),
         [sum(terms, mpmath.mpf(0)) / 24],
@@ -960,7 +996,9 @@ def test_gaussian_nll(device):
         mpmath.mpf(0.5) * (mpmath.log(vv) + (a - b) ** 2 / vv)
         for a, b, vv in zip(xm, tm, vm)
     ]
-    _assert_close(F.gaussian_nll_loss(x, t, var, full=False, reduction="none"), refs, 2.0**-90)
+    _assert_close(
+        F.gaussian_nll_loss(x, t, var, full=False, reduction="none"), refs, 2.0**-90
+    )
 
 
 def test_bce(device):
@@ -979,10 +1017,10 @@ def test_bce_with_logits(device):
     x = _leaf((24,), 209, device, -30.0, 30.0)
     t = _leaf((24,), 210, device, 0.0, 1.0)
     xm, tm = _mp(x), _mp(t)
-    refs = [
-        (1 - tv) * v + mpmath.log(1 + mpmath.exp(-v)) for v, tv in zip(xm, tm)
-    ]
-    _assert_close(F.binary_cross_entropy_with_logits(x, t, reduction="none"), refs, 2.0**-90)
+    refs = [(1 - tv) * v + mpmath.log(1 + mpmath.exp(-v)) for v, tv in zip(xm, tm)]
+    _assert_close(
+        F.binary_cross_entropy_with_logits(x, t, reduction="none"), refs, 2.0**-90
+    )
 
 
 def test_nll_and_cross_entropy(device):
@@ -1037,7 +1075,10 @@ def test_nll_ignore_index(device):
             assert none.hi.reshape(-1)[i].item() == 0.0
             assert none.lo.reshape(-1)[i].item() == 0.0
 
-    num = sum(mpmath.mpf(0) if t == ignore else -wm[t] * lm[i * 4 + t] for i, t in enumerate(tl))
+    num = sum(
+        mpmath.mpf(0) if t == ignore else -wm[t] * lm[i * 4 + t]
+        for i, t in enumerate(tl)
+    )
     den = sum(mpmath.mpf(0) if t == ignore else wm[t] for t in tl)
     _assert_close(
         F.nll_loss(logp, target, w, reduction="mean", ignore_index=ignore),

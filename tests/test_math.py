@@ -24,7 +24,9 @@ def test_sqrt(device):
 
 
 def test_sqrt_zero_and_negative(device):
-    x = dd.from_tensor(torch.tensor([0.0, -1.0, 4.0], dtype=torch.float64, device=device))
+    x = dd.from_tensor(
+        torch.tensor([0.0, -1.0, 4.0], dtype=torch.float64, device=device)
+    )
     r = dd.sqrt(x)
     assert r.hi[0] == 0 and r.lo[0] == 0
     assert torch.isnan(r.hi[1])
@@ -78,8 +80,10 @@ def test_sum_cancellation(device):
     gen = torch.Generator().manual_seed(32)
     x = rand_dd(1000, gen, 40, 53, device)
     y = dd.neg(x)
-    both = dd.DD(torch.cat([x.hi, y.hi, torch.ones(1, dtype=torch.float64, device=device)]),
-                 torch.cat([x.lo, y.lo, torch.zeros(1, dtype=torch.float64, device=device)]))
+    both = dd.DD(
+        torch.cat([x.hi, y.hi, torch.ones(1, dtype=torch.float64, device=device)]),
+        torch.cat([x.lo, y.lo, torch.zeros(1, dtype=torch.float64, device=device)]),
+    )
     ref = sum(dd_to_mp(both), mpmath.mpf(0))
     assert ref == 1
     total = dd.sum(both)

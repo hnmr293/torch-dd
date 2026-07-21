@@ -28,7 +28,7 @@ def _fetch(name: str, root: str) -> bytes:
         return gzip.decompress(f.read())
 
 
-def load_mnist(root: str = None):
+def load_mnist(root: str | None = None):
     """Return (train_x, train_y, test_x, test_y) as numpy arrays. Images are
     float32 in [0, 1] with shape (N, 784); labels are int64 with shape (N,)."""
     if root is None:

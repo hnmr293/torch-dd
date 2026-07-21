@@ -75,9 +75,7 @@ def test_hinge_embedding_and_margin_ranking(device):
     )
     r = F.hinge_embedding_loss(x, y, margin=1.0, reduction="none")
     xm = _mp(x)
-    refs = [
-        v if i % 2 == 0 else max(mpmath.mpf(0), 1 - v) for i, v in enumerate(xm)
-    ]
+    refs = [v if i % 2 == 0 else max(mpmath.mpf(0), 1 - v) for i, v in enumerate(xm)]
     _assert_close(r, refs)
     # 正常系: sum / mean reductions collapse the per-element loss.
     _assert_close(
@@ -143,9 +141,15 @@ def test_hinge_margin_boundary(device):
 
 def test_soft_margin_and_multilabel_soft_margin(device):
     x = _leaf((4, 5), 223, device)
-    y = torch.where(
-        torch.rand(4, 5, generator=torch.Generator().manual_seed(224)) > 0.5, 1.0, -1.0
-    ).double().to(device)
+    y = (
+        torch.where(
+            torch.rand(4, 5, generator=torch.Generator().manual_seed(224)) > 0.5,
+            1.0,
+            -1.0,
+        )
+        .double()
+        .to(device)
+    )
     r = F.soft_margin_loss(x, y, reduction="none")
     xm = _mp(x)
     ym = y.cpu().reshape(-1).tolist()
@@ -153,7 +157,9 @@ def test_soft_margin_and_multilabel_soft_margin(device):
     _assert_close(r, refs)
     # 正常系: sum / mean reductions.
     _assert_close(F.soft_margin_loss(x, y, reduction="sum"), [sum(refs, mpmath.mpf(0))])
-    _assert_close(F.soft_margin_loss(x, y, reduction="mean"), [sum(refs, mpmath.mpf(0)) / 20])
+    _assert_close(
+        F.soft_margin_loss(x, y, reduction="mean"), [sum(refs, mpmath.mpf(0)) / 20]
+    )
 
     t01 = ((y + 1) / 2).to(device)
     r = F.multilabel_soft_margin_loss(x, t01, reduction="none")
@@ -198,9 +204,11 @@ def test_cosine_embedding_and_triplet(device):
         )
 
     refs = [
-        (1 - cos_i(am, bm, i))
-        if i % 2 == 0
-        else max(mpmath.mpf(0), cos_i(am, bm, i) - mpmath.mpf(0.1))
+        (
+            (1 - cos_i(am, bm, i))
+            if i % 2 == 0
+            else max(mpmath.mpf(0), cos_i(am, bm, i) - mpmath.mpf(0.1))
+        )
         for i in range(6)
     ]
     _assert_close(r, refs, 2.0**-88)
@@ -281,9 +289,7 @@ def test_triplet_zero_distance(device):
         )
 
     d_pos = mpmath.sqrt(sum((mpmath.mpf(1e-6)) ** 2 for _ in range(5)))
-    refs = [
-        max(mpmath.mpf(0), d_pos - dist(ancm, negm, i) + 1) for i in range(3)
-    ]
+    refs = [max(mpmath.mpf(0), d_pos - dist(ancm, negm, i) + 1) for i in range(3)]
     _assert_close(r, refs, 2.0**-88)
 
 

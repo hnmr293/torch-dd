@@ -406,7 +406,9 @@ def mean(x: DD, dim: int | None = None, keepdim: bool = False) -> DD:
     _require_f64(x.hi, x.lo)
     count = x.hi.numel() if dim is None else x.hi.size(dim)
     total = sum(x, dim=dim, keepdim=keepdim)
-    denom = from_tensor(torch.full((), float(count), dtype=torch.float64, device=x.hi.device))
+    denom = from_tensor(
+        torch.full((), float(count), dtype=torch.float64, device=x.hi.device)
+    )
     return div(total, denom)
 
 

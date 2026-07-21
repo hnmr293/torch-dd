@@ -18,7 +18,15 @@ import torch
 import torch_dd as dd
 from torch_dd import native
 
-from helpers import ADD_TOL, DIV_TOL, MUL_TOL, assert_close_mp, dd_to_mp, rand_dd, rand_f64
+from helpers import (
+    ADD_TOL,
+    DIV_TOL,
+    MUL_TOL,
+    assert_close_mp,
+    dd_to_mp,
+    rand_dd,
+    rand_f64,
+)
 
 pytestmark = pytest.mark.skipif(
     not native.is_available(), reason="native extension is not built"
@@ -129,7 +137,9 @@ def test_top_binade_and_directed_cases(device, force_python):
     # the guarded Dekker split; both must produce the identical exact result.
     dbl_max = 1.7976931348623157e308
     a = dd.from_tensor(
-        torch.tensor([dbl_max, -dbl_max, 1e300, 6.7e299], dtype=torch.float64, device=device)
+        torch.tensor(
+            [dbl_max, -dbl_max, 1e300, 6.7e299], dtype=torch.float64, device=device
+        )
     )
     b = dd.from_tensor(
         torch.tensor([2.0**-30, 0.5, 3.5e-9, 2.0], dtype=torch.float64, device=device)
@@ -145,7 +155,11 @@ def test_accuracy_vs_mpmath_native(device):
     x, y = _pair(256, 75, device)
     for op, tol in [(dd.add, ADD_TOL), (dd.mul, MUL_TOL), (dd.div, DIV_TOL)]:
         refs = [
-            {dd.add: lambda a, b: a + b, dd.mul: lambda a, b: a * b, dd.div: lambda a, b: a / b}[op](a, b)
+            {
+                dd.add: lambda a, b: a + b,
+                dd.mul: lambda a, b: a * b,
+                dd.div: lambda a, b: a / b,
+            }[op](a, b)
             for a, b in zip(dd_to_mp(x), dd_to_mp(y))
         ]
         assert_close_mp(op(x, y), refs, tol)
@@ -200,14 +214,32 @@ def _to_rows(x):
 # pure-torch reference must agree bit-for-bit (NaN slots matching) on how the
 # special value propagates, because both share the same guarded EFT order.
 _SPECIAL_HI = [
-    float("inf"), float("-inf"), float("nan"),
-    0.0, -0.0, 1.5, -3.25, float("inf"), float("-inf"),
-    2.0, float("nan"), 1e308,
+    float("inf"),
+    float("-inf"),
+    float("nan"),
+    0.0,
+    -0.0,
+    1.5,
+    -3.25,
+    float("inf"),
+    float("-inf"),
+    2.0,
+    float("nan"),
+    1e308,
 ]
 _SPECIAL_LO = [
-    0.0, 0.0, 0.0,
-    0.0, 0.0, 2.0**-54, -3.25 * 2.0**-55, 0.0, 0.0,
-    2.0**-53, 0.0, 1e308 * 2.0**-55,
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    0.0,
+    2.0**-54,
+    -3.25 * 2.0**-55,
+    0.0,
+    0.0,
+    2.0**-53,
+    0.0,
+    1e308 * 2.0**-55,
 ]
 
 
@@ -268,7 +300,8 @@ def test_sqrt_special_values_bitequal_python(device, force_python):
     x = dd.DD(
         torch.tensor(
             [0.0, -0.0, -1.0, -4.0, float("inf"), float("nan")],
-            dtype=torch.float64, device=device,
+            dtype=torch.float64,
+            device=device,
         ),
         torch.zeros(6, dtype=torch.float64, device=device),
     )
@@ -286,11 +319,13 @@ def test_add_inf_matches_ieee(device):
     # against torch's own float64 addition rather than the other backend.
     ah = torch.tensor(
         [float("inf"), float("inf"), float("-inf"), 1.0, float("nan")],
-        dtype=torch.float64, device=device,
+        dtype=torch.float64,
+        device=device,
     )
     bh = torch.tensor(
         [1.0, float("-inf"), float("-inf"), float("inf"), 2.0],
-        dtype=torch.float64, device=device,
+        dtype=torch.float64,
+        device=device,
     )
     x = dd.DD(ah, torch.zeros_like(ah))
     y = dd.DD(bh, torch.zeros_like(bh))
@@ -317,11 +352,21 @@ def _boundary_pair(device):
     tiny = 2.0**-1000  # small normal, exercises the div subnormal-scale clamp
     a_hi = torch.tensor(
         [
-            dbl_max, -dbl_max, band_edge, -band_edge,
-            split_thr, 1.0000001 * split_thr, 1e300, -6.7e299,
-            tiny, -tiny, 2.0**-1022, 5e-324,  # subnormal hi
+            dbl_max,
+            -dbl_max,
+            band_edge,
+            -band_edge,
+            split_thr,
+            1.0000001 * split_thr,
+            1e300,
+            -6.7e299,
+            tiny,
+            -tiny,
+            2.0**-1022,
+            5e-324,  # subnormal hi
         ],
-        dtype=torch.float64, device=device,
+        dtype=torch.float64,
+        device=device,
     )
     # lo kept within ulp(hi)/2 (0 where hi is already at the representable edge).
     a_lo = torch.where(
@@ -331,11 +376,21 @@ def _boundary_pair(device):
     )
     b_hi = torch.tensor(
         [
-            2.0**-40, 0.5, 2.0**-30, 3.0,
-            7.5e-9, 2.0, -1.25e-4, 2.0,
-            2.0**60, -4.0, 1.5, 2.0**80,
+            2.0**-40,
+            0.5,
+            2.0**-30,
+            3.0,
+            7.5e-9,
+            2.0,
+            -1.25e-4,
+            2.0,
+            2.0**60,
+            -4.0,
+            1.5,
+            2.0**80,
         ],
-        dtype=torch.float64, device=device,
+        dtype=torch.float64,
+        device=device,
     )
     b_lo = b_hi * 2.0**-55
     return (
@@ -381,11 +436,13 @@ def test_div_subnormal_scale_bitequal_python(device, force_python):
     # overflow); den spans subnormal, tiny-normal, and DBL_MAX-band magnitudes.
     num_hi = torch.tensor(
         [1.0, -2.5, 3.0, 7.0, -5.0, 1.0],
-        dtype=torch.float64, device=device,
+        dtype=torch.float64,
+        device=device,
     )
     den_hi = torch.tensor(
         [2.0**-1022, 5e-324, 2.0**-1000, 1.7976931348623157e308, 1e300, 2.0**-1074],
-        dtype=torch.float64, device=device,
+        dtype=torch.float64,
+        device=device,
     )
     x = dd.from_hilo(num_hi, num_hi * 2.0**-54)
     y = dd.from_hilo(den_hi, torch.zeros_like(den_hi))
@@ -405,7 +462,8 @@ def test_sqrt_boundary_accuracy_native(device):
     # here). 2**1020 is the largest binade whose seed square stays finite.
     hi = torch.tensor(
         [2.0**1020, 1e300, 2.0**-1000, 2.0**-1040],
-        dtype=torch.float64, device=device,
+        dtype=torch.float64,
+        device=device,
     )
     x = dd.from_hilo(hi, torch.where(hi > 1e-290, hi * 2.0**-54, torch.zeros_like(hi)))
     refs = [mpmath.sqrt(v) for v in dd_to_mp(x)]
@@ -423,14 +481,24 @@ def test_accuracy_vs_mpmath_native_boundary(device):
     # accuracy-tested through two_prod in test_eft; here they are covered
     # bit-for-bit by the parity tests, which do not depend on exactness).
     a_hi = torch.tensor(
-        [1e300, -1e300, 6.7e299, -6.7e299, 6.69692879491417e299,
-         1.5e300, -8e299, 9e299],
-        dtype=torch.float64, device=device,
+        [
+            1e300,
+            -1e300,
+            6.7e299,
+            -6.7e299,
+            6.69692879491417e299,
+            1.5e300,
+            -8e299,
+            9e299,
+        ],
+        dtype=torch.float64,
+        device=device,
     )
     a_lo = a_hi * 2.0**-55
     b_hi = torch.tensor(
         [2.0, 0.5, 1.5, -0.75, 1.25, -2.0, 0.5, 1.9],
-        dtype=torch.float64, device=device,
+        dtype=torch.float64,
+        device=device,
     )
     b_lo = b_hi * 2.0**-55
     x = dd.from_hilo(a_hi, a_lo)

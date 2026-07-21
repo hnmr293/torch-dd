@@ -176,18 +176,25 @@ def test_abs_negates_lo_for_negative_hi(device):
     x = dd.DD(hi, lo)
     a = dd.abs(x)
     assert (a.hi == torch.tensor([1.0, 2.0], dtype=torch.float64, device=device)).all()
-    assert (a.lo == torch.tensor([-(2.0**-60), 2.0**-60], dtype=torch.float64, device=device)).all()
+    assert (
+        a.lo
+        == torch.tensor([-(2.0**-60), 2.0**-60], dtype=torch.float64, device=device)
+    ).all()
 
 
 def test_add_inf_nan_propagation(device):
     # 異常系: a non-finite hi sum must fall back to the IEEE float64 result so
     # inf/nan propagate as they would in plain float64, with lo forced to 0.
-    hi = torch.tensor([math.inf, math.inf, -math.inf, math.nan, 1.0],
-                      dtype=torch.float64, device=device)
+    hi = torch.tensor(
+        [math.inf, math.inf, -math.inf, math.nan, 1.0],
+        dtype=torch.float64,
+        device=device,
+    )
     lo = torch.zeros_like(hi)
     x = dd.DD(hi, lo)
-    other_hi = torch.tensor([1.0, -math.inf, -math.inf, 1.0, math.inf],
-                            dtype=torch.float64, device=device)
+    other_hi = torch.tensor(
+        [1.0, -math.inf, -math.inf, 1.0, math.inf], dtype=torch.float64, device=device
+    )
     y = dd.DD(other_hi, torch.zeros_like(other_hi))
     r = dd.add(x, y)
     # inf + 1 = inf; inf + (-inf) = nan; -inf + (-inf) = -inf; nan + 1 = nan;
@@ -232,7 +239,10 @@ def test_compare_lo_tiebreak_both_directions(device):
     # 境界値: equal hi, lo decides ordering in both directions and eq requires
     # both words to match.
     hi = torch.tensor([1.0, 1.0, 1.0], dtype=torch.float64, device=device)
-    a = dd.DD(hi, torch.tensor([0.0, 2.0**-60, -(2.0**-60)], dtype=torch.float64, device=device))
+    a = dd.DD(
+        hi,
+        torch.tensor([0.0, 2.0**-60, -(2.0**-60)], dtype=torch.float64, device=device),
+    )
     b = dd.DD(hi, torch.tensor([0.0, 0.0, 0.0], dtype=torch.float64, device=device))
     # element 0: equal; element 1: a > b; element 2: a < b.
     assert dd.eq(a, b).tolist() == [True, False, False]
@@ -349,12 +359,16 @@ def test_from_tensor_upcasts_f32(device):
     t = torch.tensor([1.5, -0.25], dtype=torch.float32, device=device)
     x = dd.from_tensor(t)
     assert x.hi.dtype == torch.float64 and (x.lo == 0).all()
-    assert (x.hi == torch.tensor([1.5, -0.25], dtype=torch.float64, device=device)).all()
+    assert (
+        x.hi == torch.tensor([1.5, -0.25], dtype=torch.float64, device=device)
+    ).all()
 
 
 def test_from_tensor_f64_is_exact_identity(device):
     # A float64 input must pass through with lo == 0 and hi bit-identical.
-    t = torch.tensor([math.pi, -1.0e300, 2.0**-1074], dtype=torch.float64, device=device)
+    t = torch.tensor(
+        [math.pi, -1.0e300, 2.0**-1074], dtype=torch.float64, device=device
+    )
     x = dd.from_tensor(t)
     assert (x.hi == t).all() and (x.lo == 0).all()
 

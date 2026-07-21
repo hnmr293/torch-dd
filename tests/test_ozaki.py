@@ -296,9 +296,9 @@ def test_padding_at_int_mm_minimums():
     assert ozaki._MIN_DIM == 32
     gen = torch.Generator().manual_seed(142)
     for n, k, m in [
-        (16, 8, 16),   # n, m at the strict _int_mm minimum; k an exact multiple
-        (17, 1, 17),   # k = 1 (smallest inner dim), narrow rows
-        (16, 9, 32),   # k = 9 not a multiple of 8; n at minimum, m at pad floor
+        (16, 8, 16),  # n, m at the strict _int_mm minimum; k an exact multiple
+        (17, 1, 17),  # k = 1 (smallest inner dim), narrow rows
+        (16, 9, 32),  # k = 9 not a multiple of 8; n at minimum, m at pad floor
         (32, 40, 16),  # k = 40 (5*8) above the floor; n at pad floor, m at min
     ]:
         a = _rand_mat(n, k, gen, -2, 2)

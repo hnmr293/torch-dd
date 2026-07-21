@@ -125,7 +125,9 @@ def test_avg_pool_padded_gradient(device):
         x = _leaf((1, 2, 7, 7), 713, device)
         px = _plain(x)
         _run(
-            lambda a: F.avg_pool2d(a, 3, stride=2, padding=1, count_include_pad=include),
+            lambda a: F.avg_pool2d(
+                a, 3, stride=2, padding=1, count_include_pad=include
+            ),
             [x],
             [px],
         )
@@ -175,10 +177,16 @@ def test_conv_grouped_dilated_gradient(device):
 
 
 def test_conv_transpose_gradient(device):
-    x, w, b = _leaf((1, 3, 4, 4), 725, device), _leaf((3, 2, 3, 3), 726, device), _leaf((2,), 727, device)
+    x, w, b = (
+        _leaf((1, 3, 4, 4), 725, device),
+        _leaf((3, 2, 3, 3), 726, device),
+        _leaf((2,), 727, device),
+    )
     px, pw, pb = _plain(x), _plain(w), _plain(b)
     _run(
-        lambda a, c, d: F.conv_transpose2d(a, c, d, stride=2, padding=1, output_padding=1),
+        lambda a, c, d: F.conv_transpose2d(
+            a, c, d, stride=2, padding=1, output_padding=1
+        ),
         [x, w, b],
         [px, pw, pb],
     )
@@ -225,7 +233,13 @@ def test_interpolate_2d_gradient(device, kw):
 def test_interpolate_3d_gradient(device):
     x = _leaf((1, 1, 3, 4, 4), 732, device)
     px = _plain(x)
-    _run(lambda a: F.interpolate(a, size=(5, 6, 6), mode="trilinear", align_corners=False), [x], [px])
+    _run(
+        lambda a: F.interpolate(
+            a, size=(5, 6, 6), mode="trilinear", align_corners=False
+        ),
+        [x],
+        [px],
+    )
     _fidelity(x.grad, px.grad)
 
 
@@ -254,9 +268,16 @@ def test_embedding_bag_per_sample_weights_gradient(device):
     w = _leaf((8, 4), 735, device)
     idx = torch.tensor([1, 3, 0, 2, 2, 4, 1], device=device)
     off = torch.tensor([0, 3, 3, 5], device=device)
-    psw = (torch.rand(7, generator=torch.Generator().manual_seed(736), dtype=torch.float64) + 0.5).to(device)
+    psw = (
+        torch.rand(7, generator=torch.Generator().manual_seed(736), dtype=torch.float64)
+        + 0.5
+    ).to(device)
     pw = _plain(w)
-    _run(lambda a: F.embedding_bag(idx, a, off, mode="sum", per_sample_weights=psw), [w], [pw])
+    _run(
+        lambda a: F.embedding_bag(idx, a, off, mode="sum", per_sample_weights=psw),
+        [w],
+        [pw],
+    )
     _fidelity(w.grad, pw.grad)
 
 
@@ -265,19 +286,37 @@ def test_embedding_bag_per_sample_weights_gradient(device):
 
 @pytest.mark.parametrize("kw", [{}, dict(is_causal=True)])
 def test_sdpa_gradient(device, kw):
-    q, k, v = _leaf((2, 3, 4, 5), 737, device), _leaf((2, 3, 6, 5), 738, device), _leaf((2, 3, 6, 5), 739, device)
+    q, k, v = (
+        _leaf((2, 3, 4, 5), 737, device),
+        _leaf((2, 3, 6, 5), 738, device),
+        _leaf((2, 3, 6, 5), 739, device),
+    )
     pq, pk, pv = _plain(q), _plain(k), _plain(v)
-    _run(lambda a, b, c: F.scaled_dot_product_attention(a, b, c, **kw), [q, k, v], [pq, pk, pv])
+    _run(
+        lambda a, b, c: F.scaled_dot_product_attention(a, b, c, **kw),
+        [q, k, v],
+        [pq, pk, pv],
+    )
     _fidelity(q.grad, pq.grad)
     _fidelity(k.grad, pk.grad)
     _fidelity(v.grad, pv.grad)
 
 
 def test_sdpa_masked_gradient(device):
-    q, k, v = _leaf((2, 3, 4, 5), 740, device), _leaf((2, 3, 6, 5), 741, device), _leaf((2, 3, 6, 5), 742, device)
-    mask = (torch.rand(4, 6, generator=torch.Generator().manual_seed(743)) > 0.3).to(device)
+    q, k, v = (
+        _leaf((2, 3, 4, 5), 740, device),
+        _leaf((2, 3, 6, 5), 741, device),
+        _leaf((2, 3, 6, 5), 742, device),
+    )
+    mask = (torch.rand(4, 6, generator=torch.Generator().manual_seed(743)) > 0.3).to(
+        device
+    )
     pq, pk, pv = _plain(q), _plain(k), _plain(v)
-    _run(lambda a, b, c: F.scaled_dot_product_attention(a, b, c, attn_mask=mask), [q, k, v], [pq, pk, pv])
+    _run(
+        lambda a, b, c: F.scaled_dot_product_attention(a, b, c, attn_mask=mask),
+        [q, k, v],
+        [pq, pk, pv],
+    )
     _fidelity(q.grad, pq.grad)
     _fidelity(k.grad, pk.grad)
     _fidelity(v.grad, pv.grad)
@@ -291,10 +330,14 @@ def test_sdpa_masked_gradient(device):
 def test_grid_sample_input_gradient(device, mode, pad):
     x = _leaf((1, 2, 5, 5), 750, device)
     gen = torch.Generator().manual_seed(751)
-    grid = (torch.rand(1, 3, 4, 2, generator=gen, dtype=torch.float64) * 2.4 - 1.2).to(device)
+    grid = (torch.rand(1, 3, 4, 2, generator=gen, dtype=torch.float64) * 2.4 - 1.2).to(
+        device
+    )
     px = _plain(x)
     _run(
-        lambda a: F.grid_sample(a, grid, mode=mode, padding_mode=pad, align_corners=False),
+        lambda a: F.grid_sample(
+            a, grid, mode=mode, padding_mode=pad, align_corners=False
+        ),
         [x],
         [px],
     )
@@ -307,12 +350,18 @@ def test_grid_sample_grid_gradient(device, pad, ac):
     # gradient w.r.t. the sampling grid (bilinear), all padding transforms.
     x = _leaf((1, 2, 5, 5), 752, device)
     gen = torch.Generator().manual_seed(753)
-    grid_hi = (torch.rand(1, 3, 4, 2, generator=gen, dtype=torch.float64) * 2.4 - 1.2).to(device)
+    grid_hi = (
+        torch.rand(1, 3, 4, 2, generator=gen, dtype=torch.float64) * 2.4 - 1.2
+    ).to(device)
     gd = grid_hi.clone().requires_grad_(True)
     gp = grid_hi.clone().requires_grad_(True)
     px = _plain(x)
-    F.grid_sample(x, gd, mode="bilinear", padding_mode=pad, align_corners=ac).sum().backward()
-    F.grid_sample(px, gp, mode="bilinear", padding_mode=pad, align_corners=ac).sum().backward()
+    F.grid_sample(
+        x, gd, mode="bilinear", padding_mode=pad, align_corners=ac
+    ).sum().backward()
+    F.grid_sample(
+        px, gp, mode="bilinear", padding_mode=pad, align_corners=ac
+    ).sum().backward()
     denom = gp.grad.abs().clamp(min=1.0)
     assert ((gd.grad - gp.grad).abs() / denom <= 1e-10).all()
 
@@ -323,7 +372,9 @@ def test_grid_sample_grid_gradient(device, pad, ac):
 @pytest.mark.parametrize("reduction", ["none", "mean", "sum"])
 def test_ctc_loss_gradient(device, reduction):
     gen = torch.Generator().manual_seed(760)
-    lp = F.log_softmax(torch.randn(6, 2, 5, generator=gen, dtype=torch.float64), 2).to(device)
+    lp = F.log_softmax(torch.randn(6, 2, 5, generator=gen, dtype=torch.float64), 2).to(
+        device
+    )
     d = DDTensor(lp.clone(), torch.zeros_like(lp), requires_grad=True)
     p = lp.clone().requires_grad_(True)
     targets = torch.tensor([[1, 2, 3], [3, 1, 0]], device=device)
@@ -340,7 +391,9 @@ def test_ctc_loss_gradient(device, reduction):
 
 def test_ctc_loss_variable_length_gradient(device):
     gen = torch.Generator().manual_seed(761)
-    lp = F.log_softmax(torch.randn(8, 2, 5, generator=gen, dtype=torch.float64), 2).to(device)
+    lp = F.log_softmax(torch.randn(8, 2, 5, generator=gen, dtype=torch.float64), 2).to(
+        device
+    )
     d = DDTensor(lp.clone(), torch.zeros_like(lp), requires_grad=True)
     p = lp.clone().requires_grad_(True)
     targets = torch.tensor([[1, 2, 3, 4], [2, 3, 0, 0]], device=device)

@@ -17,6 +17,8 @@ is itself a `DDTensor`, and this optimizer consumes it in DD.
 
 from __future__ import annotations
 
+from typing import cast
+
 import torch
 
 import torch_dd as dd
@@ -60,10 +62,10 @@ class DDAdamW:
         self.weight_decay = weight_decay
         self.t = 0
         self._m = [
-            DD(torch.zeros_like(p._hi), torch.zeros_like(p._lo)) for p in self._params
+            DD(torch.zeros_like(p.hi), torch.zeros_like(p.lo)) for p in self._params
         ]
         self._v = [
-            DD(torch.zeros_like(p._hi), torch.zeros_like(p._lo)) for p in self._params
+            DD(torch.zeros_like(p.hi), torch.zeros_like(p.lo)) for p in self._params
         ]
 
     def zero_grad(self) -> None:
@@ -76,9 +78,11 @@ class DDAdamW:
         bias1 = 1.0 - self.beta1**self.t
         bias2 = 1.0 - self.beta2**self.t
         for i, p in enumerate(self._params):
-            if p.grad is None:
+            grad = p.grad
+            if grad is None:
                 continue
-            g = DD(p.grad._hi, p.grad._lo)
+            grad = cast(DDTensor, grad)  # backward produces DDTensor grads
+            g = DD(grad.hi, grad.lo)
             # Running moments, accumulated in DD so old contributions do not
             # decay into float64 rounding noise.
             m = dd.add(_scale(self._m[i], self.beta1), _scale(g, 1.0 - self.beta1))
@@ -92,10 +96,11 @@ class DDAdamW:
             v_hat = _div_scalar(v, bias2)
             denom = dd.add_d(dd.sqrt(v_hat), torch.full_like(v_hat.hi, self.eps))
             update = dd.div(m_hat, denom)
-            theta = DD(p._hi, p._lo)
+            theta = DD(p.hi, p.lo)
             # Decoupled weight decay: the wd*theta term is added to the update
             # rather than to the gradient.
             step = _scale(dd.add(update, _scale(theta, self.weight_decay)), self.lr)
             new = dd.sub(theta, step)
-            p._hi.copy_(new.hi)
-            p._lo.copy_(new.lo)
+            # p.hi / p.lo are the parameter's storage tensors; copy in place.
+            p.hi.copy_(new.hi)
+            p.lo.copy_(new.lo)

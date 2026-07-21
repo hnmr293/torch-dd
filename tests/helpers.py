@@ -20,9 +20,7 @@ DIV_TOL = 2.0**-100
 def rand_f64(n, gen, emin, emax):
     """Random float64 values: mantissa in +-[0.5, 1.5), exponent in [emin, emax]."""
     mant = torch.rand(n, generator=gen, dtype=torch.float64) + 0.5
-    sign = torch.where(
-        torch.rand(n, generator=gen) < 0.5, -1.0, 1.0
-    ).to(torch.float64)
+    sign = torch.where(torch.rand(n, generator=gen) < 0.5, -1.0, 1.0).to(torch.float64)
     exp = torch.randint(emin, emax + 1, (n,), generator=gen)
     return torch.ldexp(mant * sign, exp)
 

@@ -120,9 +120,7 @@ def test_exp_positive_infinity(device):
     # series poisons to nan with no underflow guard to rescue the positive
     # side. This asserts the mathematically correct +inf; a nan result is an
     # implementation gap to fix in src, not a reason to weaken the test.
-    x = dd.from_tensor(
-        torch.tensor([torch.inf], dtype=torch.float64, device=device)
-    )
+    x = dd.from_tensor(torch.tensor([torch.inf], dtype=torch.float64, device=device))
     r = dd.exp(x)
     assert torch.isinf(r.hi[0]) and r.hi[0] > 0
 
@@ -339,8 +337,14 @@ def test_sinh_cosh_overflow_boundary(device):
     # 709.0 is below the cutoff: both must stay finite and accurate.
     refs_s = [mpmath.sinh(mpmath.mpf(v)) for v in vals]
     refs_c = [mpmath.cosh(mpmath.mpf(v)) for v in vals]
-    assert torch.isfinite(s.hi[0]) and abs((dd_to_mp(s)[0] - refs_s[0]) / refs_s[0]) <= 2.0**-95
-    assert torch.isfinite(c.hi[0]) and abs((dd_to_mp(c)[0] - refs_c[0]) / refs_c[0]) <= 2.0**-95
+    assert (
+        torch.isfinite(s.hi[0])
+        and abs((dd_to_mp(s)[0] - refs_s[0]) / refs_s[0]) <= 2.0**-95
+    )
+    assert (
+        torch.isfinite(c.hi[0])
+        and abs((dd_to_mp(c)[0] - refs_c[0]) / refs_c[0]) <= 2.0**-95
+    )
     # 710.0 is above the cutoff: signed inf for sinh, +inf for cosh, lo = 0.
     assert torch.isinf(s.hi[2]) and s.hi[2] > 0 and s.lo[2] == 0.0
     assert torch.isinf(s.hi[4]) and s.hi[4] < 0 and s.lo[4] == 0.0
@@ -385,7 +389,9 @@ def test_sinh_tanh_small_boundary_both_sides(device):
 
 def test_hyperbolic_edges(device):
     x = dd.from_tensor(
-        torch.tensor([0.0, 50.0, -50.0, 800.0, -800.0], dtype=torch.float64, device=device)
+        torch.tensor(
+            [0.0, 50.0, -50.0, 800.0, -800.0], dtype=torch.float64, device=device
+        )
     )
     assert dd.sinh(x).hi[0] == 0 and dd.cosh(x).hi[0] == 1 and dd.tanh(x).hi[0] == 0
     assert dd.tanh(x).hi[1] == 1.0 and dd.tanh(x).lo[1] == 0.0
@@ -420,9 +426,7 @@ def test_rsqrt_special_values(device):
     # nan argument propagates. rsqrt(0) = +inf is the sole finite-input pole
     # (already covered by test_rsqrt_edges).
     x = dd.from_tensor(
-        torch.tensor(
-            [-1.0, -torch.inf, torch.nan], dtype=torch.float64, device=device
-        )
+        torch.tensor([-1.0, -torch.inf, torch.nan], dtype=torch.float64, device=device)
     )
     r = dd.rsqrt(x)
     assert torch.isnan(r.hi[0])
@@ -450,7 +454,9 @@ def test_pow_accuracy(device):
     expo = torch.rand(256, generator=gen, dtype=torch.float64) * 10 - 5
     x = dd.from_tensor(base.to(device))
     y = dd.from_tensor(expo.to(device))
-    refs = [mpmath.mpf(b) ** mpmath.mpf(e) for b, e in zip(base.tolist(), expo.tolist())]
+    refs = [
+        mpmath.mpf(b) ** mpmath.mpf(e) for b, e in zip(base.tolist(), expo.tolist())
+    ]
     assert_close_mp(dd.pow(x, y), refs, 2.0**-98)
 
 
@@ -543,9 +549,7 @@ def test_pow_fractional_boundaries(device):
     expo_vals = [2.5, -3.3, 43.0, 0.5, -7.0]
     x = dd.from_tensor(torch.tensor(base_vals, dtype=torch.float64, device=device))
     y = dd.from_tensor(torch.tensor(expo_vals, dtype=torch.float64, device=device))
-    refs = [
-        mpmath.mpf(b) ** mpmath.mpf(e) for b, e in zip(base_vals, expo_vals)
-    ]
+    refs = [mpmath.mpf(b) ** mpmath.mpf(e) for b, e in zip(base_vals, expo_vals)]
     # pow inherits exp's ~2**-98 profile plus log's; keep the documented bound.
     assert_close_mp(dd.pow(x, y), refs, 2.0**-97)
 
@@ -653,8 +657,20 @@ def test_native_kernels_match_python(device):
         pytest.skip("native extension is not built")
     x = _uniform(128, 142, device, 0.1, 20.0)
     y = _uniform(128, 143, device, -3.0, 3.0)
-    cases = [(f, (x,)) for f in (dd.exp, dd.log, dd.sin, dd.cos, dd.tan,
-                                 dd.sinh, dd.cosh, dd.tanh, dd.rsqrt)]
+    cases = [
+        (f, (x,))
+        for f in (
+            dd.exp,
+            dd.log,
+            dd.sin,
+            dd.cos,
+            dd.tan,
+            dd.sinh,
+            dd.cosh,
+            dd.tanh,
+            dd.rsqrt,
+        )
+    ]
     cases.append((dd.pow, (x, y)))
     for fn, args in cases:
         native.enable(True)
@@ -696,5 +712,7 @@ def test_ddtensor_dispatch(device):
     assert (r.hi == ref.hi).all() and (r.lo == ref.lo).all()
     # Non-integral exponents use exp(y * log(x)).
     r = torch.pow(xt, 2.5)
-    ref = dd.pow(x, dd.from_tensor(torch.full((), 2.5, dtype=torch.float64, device=device)))
+    ref = dd.pow(
+        x, dd.from_tensor(torch.full((), 2.5, dtype=torch.float64, device=device))
+    )
     assert (r.hi == ref.hi).all() and (r.lo == ref.lo).all()

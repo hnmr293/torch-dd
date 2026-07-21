@@ -28,6 +28,7 @@ def _force_python_backend():
     yield
     native.enable(prev)
 
+
 # By default ptxas contracts mul+add chains into DFMA, which destroys the
 # EFT error terms (observed as fma.rn.f64 in the generated PTX). On torch
 # 2.13 Triton's enable_fp_fusion option is driven by the negation of this
@@ -149,15 +150,18 @@ def test_compile_scalar_variants_bitequal(device):
 def _special_operands(device):
     ah = torch.tensor(
         [float("inf"), float("-inf"), float("nan"), 0.0, -0.0, 1.5, -3.25, 2.0],
-        dtype=torch.float64, device=device,
+        dtype=torch.float64,
+        device=device,
     )
     al = torch.tensor(
         [0.0, 0.0, 0.0, 0.0, 0.0, 2.0**-54, -3.25 * 2.0**-55, 2.0**-53],
-        dtype=torch.float64, device=device,
+        dtype=torch.float64,
+        device=device,
     )
     bh = torch.tensor(
         [1.0, float("inf"), 2.0, float("nan"), -0.0, float("-inf"), 4.0, -1.5],
-        dtype=torch.float64, device=device,
+        dtype=torch.float64,
+        device=device,
     )
     bl = torch.zeros_like(bh)
     return DD(ah, al), DD(bh, bl)
@@ -167,13 +171,24 @@ def _boundary_operands(device):
     dbl_max = 1.7976931348623157e308
     band_edge = (1.0 - 2.0**-27) * 2.0**1023 * 2.0
     ah = torch.tensor(
-        [dbl_max, -dbl_max, band_edge, 6.69692879491417e299, 1e300, 2.0**-1022, 5e-324, 2.0**-1000],
-        dtype=torch.float64, device=device,
+        [
+            dbl_max,
+            -dbl_max,
+            band_edge,
+            6.69692879491417e299,
+            1e300,
+            2.0**-1022,
+            5e-324,
+            2.0**-1000,
+        ],
+        dtype=torch.float64,
+        device=device,
     )
     al = torch.where(ah.abs() < 1e307, ah * 2.0**-54, torch.zeros_like(ah))
     bh = torch.tensor(
         [2.0**-40, 0.5, 2.0**-30, 7.5e-9, 3.0, 2.0**60, 2.0**80, -4.0],
-        dtype=torch.float64, device=device,
+        dtype=torch.float64,
+        device=device,
     )
     bl = bh * 2.0**-55
     return DD(ah, al), DD(bh, bl)

@@ -399,7 +399,9 @@ def _erfc_pos(y: DD) -> DD:
     mid = core.mul(_erfcx_cheb(y_mid), exp(core.neg(core.mul(y_mid, y_mid))))
     y_big = DD(torch.clamp(y.hi, min=_ERF_CHEB_LIMIT), y.lo)
     big = _erfc_cf(y_big)
-    r = _where(y.hi <= _ERF_TAYLOR_LIMIT, small, _where(y.hi <= _ERF_CHEB_LIMIT, mid, big))
+    r = _where(
+        y.hi <= _ERF_TAYLOR_LIMIT, small, _where(y.hi <= _ERF_CHEB_LIMIT, mid, big)
+    )
     return r
 
 
@@ -412,7 +414,9 @@ def erfc(x: DD) -> DD:
     # erfc(+inf) = 0, erfc(-inf) = 2; the tail branch evaluates a continued
     # fraction that produces nan at an infinite argument, so supply the
     # limits explicitly.
-    r = _where(torch.isposinf(x.hi), DD(torch.zeros_like(x.hi), torch.zeros_like(x.hi)), r)
+    r = _where(
+        torch.isposinf(x.hi), DD(torch.zeros_like(x.hi), torch.zeros_like(x.hi)), r
+    )
     r = _where(
         torch.isneginf(x.hi),
         DD(torch.full_like(x.hi, 2.0), torch.zeros_like(x.hi)),
@@ -437,9 +441,7 @@ def erf(x: DD) -> DD:
     # erf(+-inf) = +-1; the |x| > 1 branch is 1 - erfc, and erfc's tail
     # continued fraction is nan at an infinite argument, so set the limits.
     inf = torch.isinf(x.hi)
-    out = _where(
-        inf, DD(torch.sign(x.hi), torch.zeros_like(x.hi)), out
-    )
+    out = _where(inf, DD(torch.sign(x.hi), torch.zeros_like(x.hi)), out)
     return out
 
 
@@ -452,10 +454,12 @@ def pow_int(x: DD, n: int) -> DD:
         return DD(torch.ones_like(x.hi), torch.zeros_like(x.hi))
     m = -n if n < 0 else n
     base = x
-    result = None
+    # Identity start; multiplying by an exact 1.0 in DD is exact, so this is
+    # the plain product for the first set bit.
+    result = DD(torch.ones_like(x.hi), torch.zeros_like(x.hi))
     while m:
         if m & 1:
-            result = base if result is None else core.mul(result, base)
+            result = core.mul(result, base)
         m >>= 1
         if m:
             base = core.mul(base, base)

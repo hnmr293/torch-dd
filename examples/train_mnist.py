@@ -71,8 +71,12 @@ def main():
     ap.add_argument("--hidden", type=int, default=128)
     ap.add_argument("--lr", type=float, default=1e-3)
     ap.add_argument("--weight-decay", type=float, default=1e-2)
-    ap.add_argument("--train-size", type=int, default=10000,
-                    help="training images to use (subset for a quick demo)")
+    ap.add_argument(
+        "--train-size",
+        type=int,
+        default=10000,
+        help="training images to use (subset for a quick demo)",
+    )
     ap.add_argument("--full", action="store_true", help="use all 60k training images")
     args = ap.parse_args()
     device = args.device

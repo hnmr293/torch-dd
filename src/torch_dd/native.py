@@ -23,7 +23,9 @@ def _cuda_home_matching_torch() -> str | None:
         return None
     major = torch.version.cuda.split(".")[0]
     candidates = sorted(glob.glob(f"/usr/local/cuda-{major}*"))
-    with_nvcc = [c for c in candidates if os.path.exists(os.path.join(c, "bin", "nvcc"))]
+    with_nvcc = [
+        c for c in candidates if os.path.exists(os.path.join(c, "bin", "nvcc"))
+    ]
     return with_nvcc[-1] if with_nvcc else None
 
 
@@ -85,10 +87,27 @@ def _register_fakes() -> None:
     def pair(ah, al, *args, **kwargs):
         return torch.empty_like(ah), torch.empty_like(al)
 
-    for name in ("add_dd", "sub_dd", "mul_dd", "div_dd", "add_dd_d", "mul_dd_d",
-                 "neg_dd", "abs_dd", "sqrt_dd", "exp_dd", "log_dd", "sin_dd",
-                 "cos_dd", "tan_dd", "sinh_dd", "cosh_dd", "tanh_dd",
-                 "rsqrt_dd", "pow_dd"):
+    for name in (
+        "add_dd",
+        "sub_dd",
+        "mul_dd",
+        "div_dd",
+        "add_dd_d",
+        "mul_dd_d",
+        "neg_dd",
+        "abs_dd",
+        "sqrt_dd",
+        "exp_dd",
+        "log_dd",
+        "sin_dd",
+        "cos_dd",
+        "tan_dd",
+        "sinh_dd",
+        "cosh_dd",
+        "tanh_dd",
+        "rsqrt_dd",
+        "pow_dd",
+    ):
         torch.library.register_fake(f"torch_dd::{name}")(pair)
 
     @torch.library.register_fake("torch_dd::cmp_dd")

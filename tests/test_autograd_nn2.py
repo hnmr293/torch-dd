@@ -111,9 +111,15 @@ def test_bce_gradient(device):
 
 def test_soft_margin_gradient(device):
     x = _leaf((4, 5), 607, device)
-    y = torch.where(
-        torch.rand(4, 5, generator=torch.Generator().manual_seed(608)) > 0.5, 1.0, -1.0
-    ).double().to(device)
+    y = (
+        torch.where(
+            torch.rand(4, 5, generator=torch.Generator().manual_seed(608)) > 0.5,
+            1.0,
+            -1.0,
+        )
+        .double()
+        .to(device)
+    )
     px = _plain(x)
     F.soft_margin_loss(x, y, reduction="mean").backward()
     F.soft_margin_loss(px, y, reduction="mean").backward()
@@ -175,7 +181,11 @@ def test_layer_norm_gradient(device):
     w = _leaf((6,), 621, device, pos=True)
     b = _leaf((6,), 622, device)
     px, pw, pb = _plain(x), _plain(w), _plain(b)
-    up = (torch.rand(4, 6, generator=torch.Generator().manual_seed(623), dtype=torch.float64)).to(device)
+    up = (
+        torch.rand(
+            4, 6, generator=torch.Generator().manual_seed(623), dtype=torch.float64
+        )
+    ).to(device)
     (F.layer_norm(x, (6,), w, b) * up).sum().backward()
     (F.layer_norm(px, (6,), pw, pb) * up).sum().backward()
     _fidelity(x.grad, px.grad)
@@ -237,7 +247,11 @@ def test_weightless_layer_norm_gradient(device):
     # exceptional: no affine weight/bias.
     x = _leaf((4, 6), 631, device)
     px = _plain(x)
-    up = (torch.rand(4, 6, generator=torch.Generator().manual_seed(632), dtype=torch.float64)).to(device)
+    up = (
+        torch.rand(
+            4, 6, generator=torch.Generator().manual_seed(632), dtype=torch.float64
+        )
+    ).to(device)
     (F.layer_norm(x, (6,)) * up).sum().backward()
     (F.layer_norm(px, (6,)) * up).sum().backward()
     _fidelity(x.grad, px.grad)

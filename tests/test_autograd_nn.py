@@ -123,9 +123,11 @@ _ACTS = {
     ),
     "hardswish": (
         F.hardswish,
-        lambda v: mpmath.mpf(0)
-        if v <= -3
-        else (mpmath.mpf(1) if v >= 3 else (2 * v + 3) / mpmath.mpf(6)),
+        lambda v: (
+            mpmath.mpf(0)
+            if v <= -3
+            else (mpmath.mpf(1) if v >= 3 else (2 * v + 3) / mpmath.mpf(6))
+        ),
     ),
     "sigmoid": (torch.sigmoid, lambda v: _sig(v) * (1 - _sig(v))),
     "logsigmoid": (F.logsigmoid, lambda v: _sig(-v)),
