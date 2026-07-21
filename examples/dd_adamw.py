@@ -21,7 +21,7 @@ from typing import cast
 
 import torch
 
-from torch_dd import DDTensor, ddtensor
+from torch_dd import DDTensor, zeros_like
 
 
 class DDAdamW:
@@ -48,8 +48,8 @@ class DDAdamW:
         self.eps = eps
         self.weight_decay = weight_decay
         self.t = 0
-        self._m = [ddtensor(torch.zeros_like(p.hi)) for p in self._params]
-        self._v = [ddtensor(torch.zeros_like(p.hi)) for p in self._params]
+        self._m = [zeros_like(p) for p in self._params]
+        self._v = [zeros_like(p) for p in self._params]
 
     def zero_grad(self) -> None:
         for p in self._params:

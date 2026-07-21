@@ -8,7 +8,7 @@ import mpmath
 import pytest
 import torch
 
-from torch_dd import DDTensor, core, ddtensor
+from torch_dd import DDTensor, core, tensor
 from torch_dd.core import _DD
 
 from helpers import dd_to_mp, rand_dd
@@ -33,7 +33,7 @@ def assert_bitequal(t, ref):
 
 
 def test_construction():
-    t = ddtensor([1.5, 2.5])
+    t = tensor([1.5, 2.5])
     assert isinstance(t, DDTensor)
     assert t.dtype == torch.float64
     assert t.shape == (2,)
@@ -43,14 +43,14 @@ def test_construction():
 
 def test_construction_from_tensor_copies():
     src = torch.tensor([1.0, 2.0], dtype=torch.float64)
-    t = ddtensor(src)
+    t = tensor(src)
     src[0] = 99.0
     assert t.hi[0] == 1.0
 
 
 def test_construction_rejects_int():
     with pytest.raises(TypeError):
-        ddtensor(torch.tensor([1, 2]))
+        tensor(torch.tensor([1, 2]))
 
 
 def test_from_hilo_normalizes(device):
@@ -61,8 +61,41 @@ def test_from_hilo_normalizes(device):
 
 
 def test_repr():
-    t = ddtensor([1.0])
+    t = tensor([1.0])
     assert "DDTensor" in repr(t)
+
+
+def test_item(device):
+    # 正常系: item() returns the float64 value as a Python float
+    v = tensor(3.5, device=device).item()
+    assert isinstance(v, float) and v == 3.5
+    assert tensor(0.0, device=device).item() == 0.0
+    assert tensor(-2.25, device=device).item() == -2.25
+    # float(x) and tolist() go through the same _local_scalar_dense path
+    assert float(tensor(7.0, device=device)) == 7.0
+
+
+def test_item_collapses_pair(device):
+    # 境界値: a nonzero lo below hi's ulp — item() returns fl(hi + lo) == hi
+    x = DDTensor.from_hilo(
+        torch.tensor(1.0, dtype=torch.float64, device=device),
+        torch.tensor(2.0**-60, dtype=torch.float64, device=device),
+    )
+    assert x.item() == 1.0 == x.hi.item()
+    # a genuine DD (pi) still collapses to its correctly rounded hi word
+    pi = DDTensor.from_hilo(
+        torch.tensor(3.141592653589793, dtype=torch.float64, device=device),
+        torch.tensor(1.2246467991473532e-16, dtype=torch.float64, device=device),
+    )
+    assert pi.item() == pi.hi.item()
+    # a single-element (non-0-dim) tensor is also accepted
+    assert tensor([2.5], device=device).item() == 2.5
+
+
+def test_item_multielement_raises(device):
+    # 異常系: item() is only defined for a one-element tensor
+    with pytest.raises(RuntimeError):
+        tensor([1.0, 2.0], device=device).item()
 
 
 # ---------------------------------------------------------------- arithmetic

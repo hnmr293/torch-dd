@@ -10,8 +10,10 @@ dependencies = [
 
 [dependency-groups]
 dev = [
+    "black>=24",
     "matplotlib>=3.11.1",
     "mpmath>=1.3",
+    "mypy>=1.8",
     "pytest>=8",
 ]
 
@@ -24,3 +26,10 @@ packages = ["src/torch_dd"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+
+[tool.black]
+target-version = ["py312"]
+
+[tool.mypy]
+python_version = "3.12"
+files = ["src/torch_dd", "examples"]

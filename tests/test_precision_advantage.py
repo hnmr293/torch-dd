@@ -8,7 +8,7 @@ DD result matches the mathematically exact value within DD accuracy.
 import mpmath
 import torch
 
-from torch_dd import DDTensor, core, ddtensor
+from torch_dd import DDTensor, core, tensor
 
 
 def test_cancellation(device):
@@ -78,7 +78,7 @@ def test_quadratic_small_root(device):
     assert f64_rel > 1e-3  # essentially no correct digits
 
     # Same formula written with DDTensor operators, like builtin arithmetic.
-    x = ddtensor(bt)
+    x = tensor(bt)
     r = (-x + torch.sqrt(x * x - 4.0 * c)) / 2.0
     dd_val = mpmath.mpf(r.hi.item()) + mpmath.mpf(r.lo.item())
     dd_rel = abs((dd_val - ref) / ref)

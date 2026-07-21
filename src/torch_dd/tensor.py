@@ -87,17 +87,6 @@ class DDTensor(torch.Tensor):
         return handler(func, args, kwargs)
 
 
-def ddtensor(data, *, device=None, requires_grad: bool = False) -> DDTensor:
-    """Create a DDTensor (lo = 0) from array-like data or a floating tensor."""
-    if isinstance(data, DDTensor):
-        return DDTensor(data._hi.clone(), data._lo.clone(), requires_grad=requires_grad)
-    t = torch.as_tensor(data, device=device)
-    if not t.dtype.is_floating_point:
-        raise TypeError(f"expected floating-point data (got: {t.dtype})")
-    hi = t.detach().to(dtype=torch.float64, copy=True)
-    return DDTensor(hi, torch.zeros_like(hi), requires_grad=requires_grad)
-
-
 # ---------------------------------------------------------------- helpers
 
 
@@ -252,6 +241,14 @@ def _zeros_like(func, args, kwargs):
 def _ones_like(func, args, kwargs):
     x = args[0]
     return DDTensor(torch.ones_like(x._hi), torch.zeros_like(x._hi))
+
+
+def _local_scalar_dense(func, args, kwargs):
+    # Backs DDTensor.item(): collapse the pair to one float64 scalar. For a
+    # normalized DD, fl(hi + lo) == hi, so this is the correctly rounded value
+    # (the sub-float64 low word cannot survive in a Python float regardless).
+    x = args[0]
+    return (x._hi + x._lo).item()
 
 
 _HANDLERS[aten.add] = _binary(core.add)
@@ -1281,6 +1278,7 @@ _HANDLERS[aten.zeros_like] = _zeros_like
 _HANDLERS[aten.ones_like] = _ones_like
 # empty_like returns zeros for determinism; autograd only uses it as scratch.
 _HANDLERS[aten.empty_like] = _zeros_like
+_HANDLERS[aten._local_scalar_dense] = _local_scalar_dense
 
 for _packet in (
     aten.view,
