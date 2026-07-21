@@ -1,6 +1,6 @@
 [project]
 name = "torch-dd"
-version = "0.1.0"
+version = "0.1.1"
 description = "Double-double (emulated quad precision) arithmetic for PyTorch"
 readme = "README.md"
 license = "Apache-2.0"

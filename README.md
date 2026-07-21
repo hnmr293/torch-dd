@@ -1,5 +1,7 @@
 # torch-dd
 
+[![PyPI](https://img.shields.io/pypi/v/torch-dd)](https://pypi.org/project/torch-dd/)
+
 Double-double (emulated quad precision) arithmetic for PyTorch.
 
 `torch-dd` represents each number as an unevaluated sum of two `float64`
@@ -27,8 +29,7 @@ print(((one + tiny) - one).item())                       # 0.0   (wrong)
 
 one_dd = dd.ones(1)
 tiny_dd = dd.full((1,), 2.0**-60)
-r = (one_dd + tiny_dd) - one_dd
-print(r.item())                                          # 8.67e-19  (= 2**-60)
+print(((one_dd + tiny_dd) - one_dd).item())              # 8.67e-19  (= 2**-60)
 ```
 
 ## Why
@@ -50,7 +51,8 @@ root = (-x + torch.sqrt(x * x - 4.0)) / 2.0                  # like builtin math
 ## Install
 
 ```bash
-uv sync           # or: pip install -e .
+pip install torch-dd
+# or: uv add torch-dd
 ```
 
 Requirements: Python ≥ 3.12, PyTorch ≥ 2.13. The core runs in pure PyTorch. On
