@@ -215,7 +215,7 @@ def test_core_mm_falls_back_on_int_mm_runtime_error(monkeypatch):
     def boom(x, y):
         raise RuntimeError("simulated CUBLAS_STATUS_NOT_SUPPORTED")
 
-    monkeypatch.setattr(ozaki_mod, "mm", boom)
+    monkeypatch.setattr(ozaki_mod, "_mm_checked", boom)
     c = core.mm(a, b)  # must not raise
     a_sub = core._DD(a.hi[:2], a.lo[:2])
     b_sub = core._DD(b.hi[:, :2].contiguous(), b.lo[:, :2].contiguous())
@@ -253,6 +253,27 @@ def test_work_threshold_boundary():
     at_b = _rand_mat(256, m, gen, -2, 2)
     assert 256 * 256 * 256 == ozaki._MIN_WORK_CUDA
     assert ozaki.should_use(at_a, at_b)
+
+
+def test_core_route_checks_contract_once(monkeypatch):
+    gen = torch.Generator().manual_seed(164)
+    a = _rand_mat(256, 256, gen, -2, 2)
+    b = _rand_mat(256, 256, gen, -2, 2)
+    original = ozaki._contract_ok
+    calls = 0
+
+    def counted(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(ozaki, "_contract_ok", counted)
+    core.mm(a, b)
+    assert calls == 1
+
+    calls = 0
+    ozaki.mm(a, b)
+    assert calls == 1
 
 
 def test_k_exceeds_int32_limit_rejected():

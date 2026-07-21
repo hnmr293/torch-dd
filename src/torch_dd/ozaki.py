@@ -133,25 +133,34 @@ def _contract_ok(x, y, budget_pow: int) -> bool:
 def mm(x, y):
     """DD matrix product via the Ozaki scheme. Finite inputs only; raises
     when the operand dynamic range would break the accuracy contract."""
+    return _mm_impl(x, y, contract_checked=False)
+
+
+def _mm_checked(x, y):
+    """Internal entry point after ``should_use`` validated the contract."""
+    return _mm_impl(x, y, contract_checked=True)
+
+
+def _mm_impl(x, y, contract_checked):
     from . import core
 
     core._require_f64(x.hi, x.lo, y.hi, y.lo)
     if x.hi.dim() != 2 or y.hi.dim() != 2 or x.hi.size(1) != y.hi.size(0):
         raise ValueError("ozaki.mm expects 2-D operands with matching k")
     if x.hi.is_cuda:
-        return _mm_cuda(core, x, y)
-    return _mm_cpu(core, x, y)
+        return _mm_cuda(core, x, y, contract_checked)
+    return _mm_cpu(core, x, y, contract_checked)
 
 
 # ---------------------------------------------------------------- CUDA engine
 
 
-def _mm_cuda(core, x, y):
+def _mm_cuda(core, x, y, contract_checked=False):
     n, k = x.hi.shape
     m = y.hi.shape[1]
     if k > _MAX_K:
         raise ValueError(f"k={k} exceeds the int32-exactness limit {_MAX_K}")
-    if not _contract_ok(x, y, 0):
+    if not contract_checked and not _contract_ok(x, y, 0):
         raise ValueError(
             "operand dynamic range exceeds the Ozaki slice coverage; "
             "use dd.mm, which falls back to the FP64 kernel"
@@ -258,8 +267,8 @@ def _f64_params(k: int):
     return beta, p
 
 
-def _mm_cpu(core, x, y):
-    if not _contract_ok(x, y, _F64_BUDGET_POW):
+def _mm_cpu(core, x, y, contract_checked=False):
+    if not contract_checked and not _contract_ok(x, y, _F64_BUDGET_POW):
         raise ValueError(
             "operand dynamic range exceeds the Ozaki slice coverage; "
             "use dd.mm, which falls back to the FP64 kernel"

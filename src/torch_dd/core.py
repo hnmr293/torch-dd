@@ -417,9 +417,10 @@ def mm(x: _DD, y: _DD) -> _DD:
 
     The pure-torch path materializes the full (n, k, m) product tensor and
     tree-sums it; the native path accumulates per output element using the
-    sloppy DD addition (QD default), whose error stays within the
-    O(k * 2**-105 * sum|a_ik * b_kj|) contract while roughly halving the
-    fp64 instruction count of the accumulation.
+    sloppy DD addition (QD default). CUDA splits long K reductions when the
+    output grid is too small to occupy the GPU, then combines the partials
+    with accurate DD addition. Both stay within the
+    O(k * 2**-105 * sum|a_ik * b_kj|) contract.
     """
     _require_f64(x.hi, x.lo, y.hi, y.lo)
     if x.hi.dim() != 2 or y.hi.dim() != 2:
@@ -429,7 +430,7 @@ def mm(x: _DD, y: _DD) -> _DD:
 
         if ozaki.should_use(x, y):
             try:
-                return ozaki.mm(x, y)
+                return ozaki._mm_checked(x, y)
             except RuntimeError:
                 # The INT8 engine can hit a hardware/cuBLAS shape limit that
                 # slips past should_use (e.g. torch._int_mm rejecting a row
