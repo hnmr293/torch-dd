@@ -6,9 +6,39 @@ readme = "README.md"
 license = "Apache-2.0"
 license-files = ["LICENSE"]
 requires-python = ">=3.12"
+authors = [
+    { name = "hnmr" },
+]
+keywords = [
+    "pytorch",
+    "double-double",
+    "quad-precision",
+    "high-precision",
+    "floating-point",
+    "error-free-transformation",
+    "numerical-computing",
+    "autograd",
+    "tensor",
+]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Science/Research",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Operating System :: OS Independent",
+    "Topic :: Scientific/Engineering :: Mathematics",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+    "Typing :: Typed",
+]
 dependencies = [
     "torch>=2.13",
 ]
+
+[project.urls]
+Homepage = "https://github.com/hnmr293/torch-dd"
+Repository = "https://github.com/hnmr293/torch-dd"
+Issues = "https://github.com/hnmr293/torch-dd/issues"
 
 [dependency-groups]
 dev = [
