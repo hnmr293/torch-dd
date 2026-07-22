@@ -109,6 +109,29 @@ def test_mm_large_k(device):
             idx += 1
 
 
+def test_mm_split_k_non_tile_length(device):
+    # CUDA splits long K reductions across blocks. A non-tile-aligned K
+    # exercises both the partition boundaries and the final partial tile.
+    gen = torch.Generator().manual_seed(83)
+    k = 777
+    a_flat = rand_dd(2 * k, gen, -8, 8, device)
+    b_flat = rand_dd(k * 2, gen, -8, 8, device)
+    a = core._DD(a_flat.hi.reshape(2, k), a_flat.lo.reshape(2, k))
+    b = core._DD(b_flat.hi.reshape(k, 2), b_flat.lo.reshape(k, 2))
+    c = core.mm(a, b)
+    a_mp = _rows(a)
+    b_mp = _rows(b)
+    vals = dd_to_mp(c)
+    idx = 0
+    for i in range(2):
+        for j in range(2):
+            terms = [a_mp[i][kk] * b_mp[kk][j] for kk in range(k)]
+            ref = sum(terms, mpmath.mpf(0))
+            bound = 2 * k * 2.0**-105 * float(sum(abs(t) for t in terms))
+            assert abs(float(vals[idx] - ref)) <= bound
+            idx += 1
+
+
 def test_mm_cancellation_columns(device):
     # Columns that cancel: b has paired +v / -v entries, so each output is
     # the sum of k/2 tiny residuals; absolute bound via the term magnitudes.

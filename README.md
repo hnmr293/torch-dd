@@ -76,8 +76,8 @@ bit-identical results.
   and more.
 - **Fast matmul**: `@` uses an Ozaki-scheme product that turns one DD matmul
   into error-free lower-precision GEMMs — INT8 tensor cores on CUDA, blocked
-  DGEMM on CPU — above a size threshold, with a dynamic-range guard and FP64
-  fallback.
+  DGEMM on CPU — above a size threshold, with a dynamic-range guard and native
+  DD fallback.
 
 ```python
 import torch, torch_dd as dd

@@ -35,3 +35,21 @@ python examples/train_mnist.py --device cpu --epochs 5 --hidden 256
 
 Typical quick run (CUDA, 8k images, 3 epochs): test accuracy climbs from ~10%
 to ~92% in a couple of seconds.
+
+## `benchmark_mnist.py` — precision comparison
+
+Trains the same MLP with the same initialization and minibatch order in
+float64, float32, bfloat16, and double-double. Both the public `DDTensor`
+optimizer (`dd`) and the faster low-level functional optimizer (`dd-native`)
+are included. Parameters, activations, gradients, and optimizer state use the
+selected precision. The script reports test accuracy and the mean
+training-iteration time with its standard error (SEM), and writes the results
+with environment metadata to `mnist_benchmark_results.csv`. Input conversion
+and evaluation are outside the timed region.
+
+```bash
+python examples/benchmark_mnist.py
+python examples/benchmark_mnist.py --device cuda --full --epochs 5
+python examples/benchmark_mnist.py --precisions fp32 bf16 --runs 3
+python examples/benchmark_mnist.py --precisions dd dd-native
+```

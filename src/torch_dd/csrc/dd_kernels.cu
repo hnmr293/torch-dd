@@ -116,10 +116,13 @@ __global__ void sum_rows_kernel(const double* ah, const double* al, double* oh,
 // Tiled matmul: 32x32 output tile per block, 16x16 threads computing 2x2
 // outputs each, with shared-memory staging of A and B tiles. Out-of-range
 // tile slots are zero-padded, which is an exact no-op for the DD
-// accumulation. The per-(i, j) accumulation order over kk is unchanged
-// (tiles ascending, kk within a tile ascending).
+// accumulation. Each K partition processes ascending tiles and terms; split
+// partials are combined in ascending partition order below.
 constexpr int kTileDim = 32;
 constexpr int kTileK = 16;
+constexpr int kSplitKMin = 512;
+constexpr int kMaxSplitK = 8;
+constexpr int kSplitKTargetBlocks = 128;
 
 __global__ void mm_tiled_kernel(const double* ah, const double* al,
                                 const double* bh, const double* bl, double* oh,
@@ -134,9 +137,15 @@ __global__ void mm_tiled_kernel(const double* ah, const double* al,
   const int tid = threadIdx.y * blockDim.x + threadIdx.x;
   const int r_base = threadIdx.y * 2;
   const int c_base = threadIdx.x * 2;
+  const int64_t k_tiles = (k + kTileK - 1) / kTileK;
+  const int64_t tiles_per_split =
+      (k_tiles + static_cast<int64_t>(gridDim.z) - 1) / gridDim.z;
+  const int64_t first_tile = static_cast<int64_t>(blockIdx.z) * tiles_per_split;
+  const int64_t last_tile = min(k_tiles, first_tile + tiles_per_split);
 
   dd2 acc[2][2] = {};
-  for (int64_t kk0 = 0; kk0 < k; kk0 += kTileK) {
+  for (int64_t tile = first_tile; tile < last_tile; ++tile) {
+    int64_t kk0 = tile * kTileK;
     for (int idx = tid; idx < kTileDim * kTileK; idx += kTileDim * kTileDim / 4) {
       int r = idx / kTileK;
       int c = idx % kTileK;
@@ -173,11 +182,46 @@ __global__ void mm_tiled_kernel(const double* ah, const double* al,
       int64_t gi = row0 + r_base + ri;
       int64_t gj = col0 + c_base + cj;
       if (gi < n && gj < m) {
-        oh[gi * m + gj] = acc[ri][cj].hi;
-        ol[gi * m + gj] = acc[ri][cj].lo;
+        int64_t offset = static_cast<int64_t>(blockIdx.z) * n * m + gi * m + gj;
+        oh[offset] = acc[ri][cj].hi;
+        ol[offset] = acc[ri][cj].lo;
       }
     }
   }
+}
+
+// Combine contiguous K-partials in a fixed order. Accurate DD addition keeps
+// the extra split reductions well inside the matrix-product error contract.
+__global__ void mm_split_k_reduce_kernel(const double* partial_hi,
+                                         const double* partial_lo, double* oh,
+                                         double* ol, int64_t elements,
+                                         int splits) {
+  int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
+  for (int64_t i = blockIdx.x * static_cast<int64_t>(blockDim.x) + threadIdx.x;
+       i < elements; i += stride) {
+    dd2 acc{partial_hi[i], partial_lo[i]};
+    for (int split = 1; split < splits; ++split) {
+      int64_t offset = static_cast<int64_t>(split) * elements + i;
+      acc = dd_add(acc, dd2{partial_hi[offset], partial_lo[offset]});
+    }
+    oh[i] = acc.hi;
+    ol[i] = acc.lo;
+  }
+}
+
+int split_k_factor(int64_t n, int64_t k, int64_t m) {
+  if (k < kSplitKMin) {
+    return 1;
+  }
+  int64_t output_blocks = ((n + kTileDim - 1) / kTileDim) *
+                          ((m + kTileDim - 1) / kTileDim);
+  int64_t k_tiles = (k + kTileK - 1) / kTileK;
+  int splits = 1;
+  while (splits < kMaxSplitK && splits * 2 <= k_tiles &&
+         output_blocks * splits < kSplitKTargetBlocks) {
+    splits *= 2;
+  }
+  return splits;
 }
 
 // Extract signed (2**slice_bits/2)-bounded digits of hi+lo scaled by 2**-e.
@@ -350,13 +394,26 @@ std::tuple<Tensor, Tensor> mm_cuda(const Tensor& ah, const Tensor& al,
   Tensor oh = at::empty({n, m}, ah.options());
   Tensor ol = at::empty({n, m}, ah.options());
   if (n * m > 0) {
+    int splits = split_k_factor(n, k, m);
+    Tensor partial_hi = splits == 1 ? oh : at::empty({splits, n, m}, ah.options());
+    Tensor partial_lo = splits == 1 ? ol : at::empty({splits, n, m}, ah.options());
     dim3 block(kTileDim / 2, kTileDim / 2);
-    dim3 grid((m + kTileDim - 1) / kTileDim, (n + kTileDim - 1) / kTileDim);
+    dim3 grid((m + kTileDim - 1) / kTileDim,
+              (n + kTileDim - 1) / kTileDim, splits);
     mm_tiled_kernel<<<grid, block, 0, at::cuda::getCurrentCUDAStream()>>>(
         ah.const_data_ptr<double>(), al.const_data_ptr<double>(),
         bh.const_data_ptr<double>(), bl.const_data_ptr<double>(),
-        oh.mutable_data_ptr<double>(), ol.mutable_data_ptr<double>(), n, k, m);
+        partial_hi.mutable_data_ptr<double>(), partial_lo.mutable_data_ptr<double>(),
+        n, k, m);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
+    if (splits > 1) {
+      mm_split_k_reduce_kernel<<<blocks_for(n * m), kThreads, 0,
+                                 at::cuda::getCurrentCUDAStream()>>>(
+          partial_hi.const_data_ptr<double>(), partial_lo.const_data_ptr<double>(),
+          oh.mutable_data_ptr<double>(), ol.mutable_data_ptr<double>(), n * m,
+          splits);
+      C10_CUDA_KERNEL_LAUNCH_CHECK();
+    }
   }
   return {oh, ol};
 }
